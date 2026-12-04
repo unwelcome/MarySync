@@ -1,0 +1,306 @@
+package main
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+const (
+	roomTTL    = 6 * time.Hour
+	maxRooms   = 1000
+	maxMembers = 32
+)
+
+type selection struct {
+	Season  *string `json:"season"`
+	Episode *string `json:"episode"`
+	Voice   *string `json:"voice"`
+}
+
+type playback struct {
+	URL       string    `json:"url"`
+	Player    string    `json:"player"`
+	Selection selection `json:"selection"`
+	Time      *float64  `json:"time"`
+	Paused    *bool     `json:"paused"`
+}
+
+func (p *playback) valid() bool {
+	if p == nil || p.Paused == nil || (p.Player != "kodik" && p.Player != "videohub") {
+		return false
+	}
+	u, err := url.Parse(p.URL)
+	if err != nil || u.Scheme != "https" || u.Host != "borutobase.ru" || u.User != nil ||
+		u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || len(p.URL) > 1024 {
+		return false
+	}
+	name, ok := strings.CutPrefix(u.Path, "/anime-seriali/")
+	if !ok || !strings.HasSuffix(name, ".html") || strings.Contains(name, "/") {
+		return false
+	}
+	for _, field := range []*string{p.Selection.Season, p.Selection.Episode, p.Selection.Voice} {
+		if field != nil && (len(*field) == 0 || len(*field) > 256) {
+			return false
+		}
+	}
+	return p.Time == nil || (*p.Time >= 0 && *p.Time <= 86400)
+}
+
+type snapshot struct {
+	playback
+	Version    uint64 `json:"version"`
+	RecordedAt int64  `json:"recordedAt"`
+}
+
+type request struct {
+	Type        string    `json:"type"`
+	Room        string    `json:"room"`
+	HostToken   string    `json:"hostToken"`
+	ToleranceMS *int      `json:"toleranceMs"`
+	ClientTime  int64     `json:"clientTime"`
+	State       *playback `json:"state"`
+}
+
+type message struct {
+	Type        string    `json:"type"`
+	Room        string    `json:"room,omitempty"`
+	Role        string    `json:"role,omitempty"`
+	HostToken   string    `json:"hostToken,omitempty"`
+	ToleranceMS *int      `json:"toleranceMs,omitempty"`
+	State       *snapshot `json:"state,omitempty"`
+	ClientTime  int64     `json:"clientTime,omitempty"`
+	ServerTime  int64     `json:"serverTime,omitempty"`
+	Code        string    `json:"code,omitempty"`
+}
+
+type client struct {
+	conn *websocket.Conn
+	out  chan message
+	room *room
+}
+
+func (c *client) send(m message) {
+	select {
+	case c.out <- m:
+	default:
+		_ = c.conn.Close()
+	}
+}
+
+type room struct {
+	id          string
+	token       string
+	toleranceMS int
+	members     map[*client]struct{}
+	host        *client
+	state       *snapshot
+	emptySince  time.Time
+}
+
+type hub struct {
+	mu    sync.Mutex
+	rooms map[string]*room
+}
+
+func secret(size int) string {
+	raw := make([]byte, size)
+	_, _ = rand.Read(raw)
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func failure(c *client, code string) {
+	c.send(message{Type: "error", Code: code})
+}
+
+func (h *hub) remove(c *client) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if r := c.room; r != nil {
+		delete(r.members, c)
+		if r.host == c {
+			r.host = nil
+		}
+		if len(r.members) == 0 {
+			r.emptySince = time.Now()
+		}
+	}
+}
+
+func (h *hub) clean(now time.Time) {
+	for id, r := range h.rooms {
+		if len(r.members) == 0 && now.Sub(r.emptySince) >= roomTTL {
+			delete(h.rooms, id)
+		}
+	}
+}
+
+func (h *hub) handle(c *client, req request) {
+	now := time.Now()
+	if req.Type == "ping" {
+		c.send(message{Type: "pong", ClientTime: req.ClientTime, ServerTime: now.UnixMilli()})
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	switch req.Type {
+	case "create", "join":
+		if c.room != nil {
+			failure(c, "already_joined")
+			return
+		}
+		h.clean(now)
+		var r *room
+		var owner bool
+		if req.Type == "create" {
+			if req.ToleranceMS == nil || *req.ToleranceMS < 0 || *req.ToleranceMS > 30000 {
+				failure(c, "invalid_tolerance")
+				return
+			}
+			if len(h.rooms) >= maxRooms {
+				failure(c, "room_limit")
+				return
+			}
+			r = &room{
+				id: secret(18), token: secret(32), toleranceMS: *req.ToleranceMS,
+				members: make(map[*client]struct{}),
+			}
+			h.rooms[r.id] = r
+			owner = true
+		} else {
+			r = h.rooms[req.Room]
+			if r == nil {
+				failure(c, "room_missing")
+				return
+			}
+			if req.HostToken != "" {
+				owner = subtle.ConstantTimeCompare([]byte(req.HostToken), []byte(r.token)) == 1
+				if !owner {
+					failure(c, "invalid_host_token")
+					return
+				}
+			}
+			if len(r.members) >= maxMembers && !(owner && r.host != nil) {
+				failure(c, "room_full")
+				return
+			}
+		}
+		ack := message{Type: "joined", Room: r.id, Role: "guest", ToleranceMS: &r.toleranceMS, State: r.state}
+		if owner {
+			if r.host != nil {
+				delete(r.members, r.host)
+				_ = r.host.conn.Close()
+			}
+			r.host = c
+			ack.Role, ack.HostToken = "host", r.token
+		}
+		c.room = r
+		r.members[c] = struct{}{}
+		c.send(ack)
+	case "publish":
+		r := c.room
+		if r == nil || r.host != c {
+			failure(c, "host_required")
+			return
+		}
+		if !req.State.valid() {
+			failure(c, "invalid_state")
+			return
+		}
+		version := uint64(1)
+		if r.state != nil {
+			version = r.state.Version + 1
+		}
+		r.state = &snapshot{playback: *req.State, Version: version, RecordedAt: now.UnixMilli()}
+		for member := range r.members {
+			member.send(message{Type: "state", State: r.state})
+		}
+	default:
+		failure(c, "unknown_command")
+	}
+}
+
+var upgrader = websocket.Upgrader{
+	HandshakeTimeout: 5 * time.Second,
+	CheckOrigin: func(r *http.Request) bool {
+		origin := r.Header.Get("Origin")
+		return origin == "" || strings.HasPrefix(origin, "chrome-extension://")
+	},
+}
+
+func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	c := &client{conn: conn, out: make(chan message, 16)}
+	defer conn.Close()
+	defer close(c.out)
+	defer h.remove(c)
+	conn.SetReadLimit(8 * 1024)
+	go func() {
+		for event := range c.out {
+			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if err := conn.WriteJSON(event); err != nil {
+				_ = conn.Close()
+				return
+			}
+		}
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if c.room != nil {
+			deadline = time.Now().Add(45 * time.Second)
+		}
+		_ = conn.SetReadDeadline(deadline)
+		var req request
+		if err := conn.ReadJSON(&req); err != nil {
+			return
+		}
+		h.handle(c, req)
+	}
+}
+
+func routes() http.Handler {
+	h := &hub{rooms: make(map[string]*room)}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ws", h.ws)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("GET /join", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		_, _ = w.Write([]byte(`<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Комната MarySync</title><h1>Комната MarySync</h1><p>Скопируйте адрес этой страницы целиком. Откройте страницу аниме на BorutoBase, вставьте адрес в поле «Ссылка-приглашение» расширения MarySync и нажмите «Войти».</p>`))
+	})
+	return mux
+}
+
+func main() {
+	if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
+		client := http.Client{Timeout: 2 * time.Second}
+		res, err := client.Get("http://127.0.0.1:8080/healthz")
+		if err != nil || res.StatusCode != http.StatusOK {
+			os.Exit(1)
+		}
+		_ = res.Body.Close()
+		return
+	}
+	s := &http.Server{
+		Addr: ":8080", Handler: routes(),
+		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second,
+	}
+	log.Printf("MarySync listening on %s", s.Addr)
+	log.Fatal(s.ListenAndServe())
+}

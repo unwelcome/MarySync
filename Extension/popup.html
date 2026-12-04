@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MarySync</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="popup.js"></script>
+</head>
+<body>
+  <h1>MarySync</h1>
+  <div class="row">
+    <button type="button" data-command="open" data-player="videohub">VideoHub</button>
+    <button type="button" data-command="open" data-player="kodik">Kodik</button>
+  </div>
+  <div class="row">
+    <button type="button" data-command="play">Запустить</button>
+    <button type="button" data-command="pause">Пауза</button>
+  </div>
+  <form class="row" id="seek-form">
+    <label>Таймкод, сек. <input id="time" type="number" min="0" step="any" required></label>
+    <button type="submit">Перейти</button>
+  </form>
+  <div class="row">
+    <button type="button" data-command="capture">Снять состояние</button>
+    <button type="button" data-command="apply">Применить снимок</button>
+  </div>
+  <label for="snapshot">Снимок состояния</label>
+  <textarea id="snapshot" rows="10" spellcheck="false"></textarea>
+  <p id="status" role="status"></p>
+</body>
+</html>

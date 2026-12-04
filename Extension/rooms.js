@@ -1,0 +1,188 @@
+const roomKey = tabId => `room:${tabId}`;
+const pollMs = 1500;
+const labels = {
+  room_missing: "Комната закрыта или ссылка устарела.",
+  invalid_host_token: "Сервер отклонил ключ ведущего.",
+  invalid_tolerance: "Укажите допустимое расхождение от 0 до 30 секунд.",
+  room_limit: "На сервере достигнут предел числа комнат.",
+  room_full: "Комната заполнена.",
+  invalid_state: "Сервер отклонил состояние плеера.",
+  host_required: "Публиковать состояние может только ведущий.",
+};
+
+function serverURL(value) {
+  const url = new URL(value.trim());
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  if ((url.protocol !== "https:" && !(local && url.protocol === "http:")) || url.username || url.password) {
+    throw new Error("Укажите HTTPS-адрес сервера. HTTP доступен для localhost.");
+  }
+  return url;
+}
+
+function joinConfig(invitation) {
+  const url = serverURL(invitation);
+  const room = url.hash.slice(1);
+  if (url.pathname !== "/join" || !/^[\w-]{24}$/.test(room)) {
+    throw new Error("Вставьте полную ссылку-приглашение.");
+  }
+  return { origin: url.origin, room };
+}
+
+export function roomController({ capture, synchronize }) {
+  const rooms = new Map();
+  const ready = chrome.storage.session.get(null).then(items => {
+    for (const [key, config] of Object.entries(items)) {
+      if (key.startsWith("room:")) start(Number(key.slice(5)), config);
+    }
+  });
+
+  function start(tabId, config, toleranceMs) {
+    const r = { config, status: "connecting", retryMs: 1000, clock: 0 };
+    rooms.set(tabId, r);
+    const active = () => rooms.get(tabId) === r;
+
+    async function tick() {
+      if (!active() || r.busy || r.status !== "connected") return;
+      const state = r.state;
+      const host = r.role === "host";
+      r.busy = true;
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        if (tab.status !== "complete") return;
+        if (host && !r.restore) {
+          const sample = await capture(tabId);
+          if (active() && r.status === "connected" && !r.restore) {
+            r.socket.send(JSON.stringify({ type: "publish", state: sample }));
+          }
+        } else if (state) {
+          const live = () => active() && r.status === "connected";
+          await synchronize(tabId, state, r.toleranceMs, () => {
+            const elapsed = Math.max(0, Date.now() + r.clock - state.recordedAt) / 1000;
+            return state.time === null || state.paused ? state.time : state.time + elapsed;
+          }, live);
+          if (host && live()) r.restore = false;
+        }
+        r.issue = null;
+      } catch (error) {
+        if (active()) r.issue = error.message;
+      } finally {
+        r.busy = false;
+      }
+    }
+
+    function connect() {
+      if (!active()) return;
+      const url = new URL("/ws", config.origin);
+      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+      const socket = new WebSocket(url);
+      r.socket = socket;
+      let heartbeat;
+      const send = data => socket.send(JSON.stringify(data));
+      const ping = () => send({ type: "ping", clientTime: Date.now() });
+      socket.addEventListener("open", () => {
+        if (!active()) return;
+        send(config.room ? { type: "join", room: config.room, hostToken: config.hostToken } :
+          { type: "create", toleranceMs });
+        ping();
+        heartbeat = setInterval(ping, 15_000);
+      });
+      socket.addEventListener("message", event => {
+        if (!active()) return;
+        const msg = JSON.parse(event.data);
+        if (msg.type === "pong") {
+          r.clock = msg.serverTime - (Date.now() + msg.clientTime) / 2;
+        }
+        if (msg.type === "joined") {
+          r.role = msg.role;
+          r.toleranceMs = msg.toleranceMs;
+          r.state = msg.state;
+          r.restore = msg.role === "host" && Boolean(msg.state);
+          r.status = "connected";
+          r.retryMs = 1000;
+          r.issue = null;
+          config.room = msg.room;
+          config.hostToken = msg.hostToken;
+          void chrome.storage.session.set({ [roomKey(tabId)]: config });
+          void tick();
+        }
+        if (msg.type === "state" && (!r.state || msg.state.version > r.state.version)) {
+          r.state = msg.state;
+          if (r.role === "guest") void tick();
+        }
+        if (msg.type === "error") {
+          r.issue = labels[msg.code] ?? "Сервер отклонил команду.";
+          if (r.status !== "connected") {
+            r.status = "failed";
+            clearInterval(r.poll);
+            socket.close();
+            void chrome.storage.session.remove(roomKey(tabId));
+          }
+        }
+      });
+      socket.addEventListener("close", () => {
+        clearInterval(heartbeat);
+        if (!active() || r.status === "failed") return;
+        if (!config.room && r.status === "connecting") {
+          r.status = "failed";
+          r.issue = "Не удалось подключиться к серверу. Проверьте адрес и доступность.";
+          clearInterval(r.poll);
+          return;
+        }
+        r.status = "reconnecting";
+        r.retryTimer = setTimeout(connect, r.retryMs);
+        r.retryMs = Math.min(r.retryMs * 2, 15_000);
+      });
+    }
+
+    r.poll = setInterval(tick, pollMs);
+    connect();
+  }
+
+  async function leave(tabId) {
+    const r = rooms.get(tabId);
+    if (r) {
+      rooms.delete(tabId);
+      clearInterval(r.poll);
+      clearTimeout(r.retryTimer);
+      r.socket?.close();
+    }
+    await chrome.storage.session.remove(roomKey(tabId));
+  }
+
+  async function command({ tabId, command, value }) {
+    await ready;
+    if (command === "room-leave") {
+      await leave(tabId);
+      return null;
+    }
+    const r = rooms.get(tabId);
+    if (command === "room-info") {
+      if (!r) return null;
+      return {
+        role: r.role, status: r.status, issue: r.issue, toleranceMs: r.toleranceMs,
+        invitation: r.config.room ? `${r.config.origin}/join#${r.config.room}` : null,
+      };
+    }
+    if (r && r.status !== "failed") throw new Error("Сначала выйдите из текущей комнаты.");
+    if (command === "room-create") {
+      const url = serverURL(value.server);
+      if (!Number.isInteger(value.toleranceMs) || value.toleranceMs < 0 || value.toleranceMs > 30000) {
+        throw new Error("Укажите допустимое расхождение от 0 до 30 секунд.");
+      }
+      start(tabId, { origin: url.origin }, value.toleranceMs);
+    } else if (command === "room-join") {
+      start(tabId, joinConfig(value));
+    }
+    return null;
+  }
+
+  chrome.tabs.onRemoved.addListener(tabId => void ready.then(() => leave(tabId)));
+  chrome.webNavigation.onCommitted.addListener(details => {
+    if (details.frameId !== 0 || details.transitionType !== "reload") return;
+    void ready.then(() => {
+      const r = rooms.get(details.tabId);
+      if (r?.role === "host" && r.state) r.restore = true;
+    });
+  });
+  return command;
+}

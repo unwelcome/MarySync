@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "MarySync — прототип плеера",
+  "version": "0.2.0",
+  "minimum_chrome_version": "116",
+  "permissions": ["scripting", "storage", "webNavigation"],
+  "host_permissions": ["https://borutobase.ru/*", "https://kodikplayer.com/*"],
+  "background": { "service_worker": "worker.js", "type": "module" },
+  "action": { "default_popup": "popup.html" }
+}

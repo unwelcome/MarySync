@@ -1,0 +1,11 @@
+services:
+  marysync:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${MARYSYNC_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "/marysync", "healthcheck"]
+      interval: 30s
+      timeout: 3s
+      retries: 3

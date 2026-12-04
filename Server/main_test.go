@@ -80,6 +80,10 @@ func TestRoomMembershipAndRecovery(t *testing.T) {
 		received.RecordedAt != firstSample {
 		t.Fatalf("wrong state: %+v", received)
 	}
+	write(guest, request{Type: "pause", Paused: &paused, Version: received.Version})
+	if got := read(guest, "error"); got.Code != "shared_required" {
+		t.Fatalf("viewer changed the host-only room: %+v", got)
+	}
 
 	returningGuest, returningHost := dial(), dial()
 	write(returningGuest, request{Type: "join", Room: owner.Room})
@@ -110,5 +114,41 @@ func TestRoomMembershipAndRecovery(t *testing.T) {
 	write(returningHost, request{Type: "publish", State: state})
 	if got := read(returningGuest, "state"); got.State == nil || got.State.SeekVersion != 0 {
 		t.Fatalf("seek marker leaked into a different episode: %+v", got)
+	}
+
+	sharedHost, peer := dial(), dial()
+	write(sharedHost, request{Type: "create", ToleranceMS: &tolerance, Mode: "shared"})
+	shared := read(sharedHost, "joined")
+	write(peer, request{Type: "join", Room: shared.Room, Mode: "host"})
+	if got := read(peer, "joined"); got.Mode != "shared" {
+		t.Fatalf("join changed the room mode: %+v", got)
+	}
+	write(sharedHost, request{Type: "create", ToleranceMS: &tolerance, Mode: "host"})
+	if got := read(sharedHost, "error"); got.Code != "already_joined" {
+		t.Fatalf("creator changed mode mid-room: %+v", got)
+	}
+
+	paused = false
+	write(sharedHost, request{Type: "publish", State: state})
+	read(sharedHost, "state")
+	playing := read(peer, "state").State
+	pause := true
+	write(peer, request{Type: "pause", Paused: &pause, Version: playing.Version})
+	read(peer, "state")
+	stopped := read(sharedHost, "state").State
+	if !*stopped.Paused || stopped.PauseVersion != stopped.Version || *stopped.Time < position {
+		t.Fatalf("peer did not pause room at its current position: %+v", stopped)
+	}
+
+	// A sample in flight from before the pause must not win over the peer.
+	write(sharedHost, request{Type: "publish", State: state, Version: playing.Version})
+	resume := false
+	write(sharedHost, request{Type: "pause", Paused: &resume, Version: stopped.Version})
+	resumed := read(sharedHost, "state").State
+	if *resumed.Paused || resumed.Version != stopped.Version+1 || *resumed.Time != *stopped.Time {
+		t.Fatalf("room did not resume from the paused position: %+v", resumed)
+	}
+	if got := read(peer, "state").State; got.Version != resumed.Version || *got.Paused {
+		t.Fatalf("peer did not receive resume: %+v", got)
 	}
 }

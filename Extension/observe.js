@@ -1,12 +1,26 @@
 (() => {
   const site = location.hostname === "borutobase.ru";
   const player = location.hostname === "kodikplayer.com" ? "kodik" : "videohub";
+  let interactedAt = -Infinity;
+  for (const type of ["pointerdown", "keydown"]) {
+    document.addEventListener(type, event => {
+      if (event.isTrusted) interactedAt = performance.now();
+    }, true);
+  }
   function observe(event) {
     if (site ? event.target.localName !== "video-player" : !(event.target instanceof HTMLVideoElement)) return;
+    const state = site && event.type === "changeState" ? event.detail?.state : event.type;
+    const user = performance.now() - interactedAt < 700;
+    const paused = site && !user ? undefined :
+      ["pause", "paused"].includes(state) && !event.target.ended ? true :
+        ["play", "playing", "playStart"].includes(state) && (site || state === "play") ? false : undefined;
     void chrome.runtime.sendMessage({
       command: "player-event",
       player,
       seek: event.type === "seeked",
+      user,
+      paused,
+      ended: event.type === "ended" || event.type === "playComplete",
       ready: ["canplay", "playing", "playStart", "adEnd"].includes(event.type),
     }).catch(() => {});
   }

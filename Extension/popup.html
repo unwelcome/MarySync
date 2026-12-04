@@ -12,14 +12,24 @@
   <section aria-label="Комната совместного просмотра">
     <div id="room-forms">
       <form id="create-room">
-        <label>Адрес сервера <input id="server" type="url" required placeholder="https://watch.example.com"></label>
+        <div class="row server-row">
+          <span id="server-address"></span>
+          <button type="button" id="change-server" aria-expanded="false" aria-controls="server-editor">Сменить сервер</button>
+        </div>
+        <label id="server-editor" hidden>Адрес сервера <input id="server" inputmode="url" spellcheck="false"></label>
+        <label>Режим комнаты
+          <select id="room-mode">
+            <option value="host">Ведущий и зрители</option>
+            <option value="shared">Все равны</option>
+          </select>
+        </label>
         <div class="row">
           <label>Допуск, сек. <input id="tolerance" type="number" min="0" step="0.001" required></label>
           <button type="submit">Создать комнату</button>
         </div>
       </form>
       <form id="join-room">
-        <label>Ссылка-приглашение <input id="invite" type="url" required></label>
+        <label>Ссылка-приглашение <input id="invite" inputmode="url" spellcheck="false" required></label>
         <button type="submit">Войти</button>
       </form>
     </div>

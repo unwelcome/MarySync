@@ -20,6 +20,8 @@ const (
 	roomTTL    = 6 * time.Hour
 	maxRooms   = 1000
 	maxMembers = 32
+	modeHost   = "host"
+	modeShared = "shared"
 )
 
 type selection struct {
@@ -75,9 +77,10 @@ func (p playback) sameSource(other playback) bool {
 
 type snapshot struct {
 	playback
-	Version     uint64 `json:"version"`
-	RecordedAt  int64  `json:"recordedAt"`
-	SeekVersion uint64 `json:"seekVersion,omitempty"`
+	Version      uint64 `json:"version"`
+	RecordedAt   int64  `json:"recordedAt"`
+	SeekVersion  uint64 `json:"seekVersion,omitempty"`
+	PauseVersion uint64 `json:"pauseVersion,omitempty"`
 }
 
 type request struct {
@@ -85,6 +88,9 @@ type request struct {
 	Room        string    `json:"room"`
 	HostToken   string    `json:"hostToken"`
 	ToleranceMS *int64    `json:"toleranceMs"`
+	Mode        string    `json:"mode"`
+	Paused      *bool     `json:"paused"`
+	Version     uint64    `json:"version"`
 	ClientTime  int64     `json:"clientTime"`
 	SampledAt   int64     `json:"sampledAt"`
 	Seek        bool      `json:"seek"`
@@ -97,6 +103,7 @@ type message struct {
 	Role        string    `json:"role,omitempty"`
 	HostToken   string    `json:"hostToken,omitempty"`
 	ToleranceMS *int64    `json:"toleranceMs,omitempty"`
+	Mode        string    `json:"mode,omitempty"`
 	State       *snapshot `json:"state,omitempty"`
 	ClientTime  int64     `json:"clientTime,omitempty"`
 	ServerTime  int64     `json:"serverTime,omitempty"`
@@ -118,13 +125,21 @@ func (c *client) send(m message) {
 }
 
 type room struct {
-	id          string
-	token       string
-	toleranceMS int64
-	members     map[*client]struct{}
-	host        *client
-	state       *snapshot
-	emptySince  time.Time
+	id            string
+	token         string
+	toleranceMS   int64
+	mode          string
+	members       map[*client]struct{}
+	host          *client
+	state         *snapshot
+	sourceVersion uint64
+	emptySince    time.Time
+}
+
+func (r *room) broadcast() {
+	for member := range r.members {
+		member.send(message{Type: "state", State: r.state})
+	}
 }
 
 type hub struct {
@@ -182,6 +197,13 @@ func (h *hub) handle(c *client, req request) {
 		var r *room
 		var owner bool
 		if req.Type == "create" {
+			if req.Mode == "" {
+				req.Mode = modeHost
+			}
+			if req.Mode != modeHost && req.Mode != modeShared {
+				failure(c, "invalid_mode")
+				return
+			}
 			if req.ToleranceMS == nil || *req.ToleranceMS < 0 || *req.ToleranceMS > 1<<53-1 {
 				failure(c, "invalid_tolerance")
 				return
@@ -191,7 +213,7 @@ func (h *hub) handle(c *client, req request) {
 				return
 			}
 			r = &room{
-				id: secret(18), token: secret(32), toleranceMS: *req.ToleranceMS,
+				id: secret(18), token: secret(32), toleranceMS: *req.ToleranceMS, mode: req.Mode,
 				members: make(map[*client]struct{}),
 			}
 			h.rooms[r.id] = r
@@ -214,7 +236,7 @@ func (h *hub) handle(c *client, req request) {
 				return
 			}
 		}
-		ack := message{Type: "joined", Room: r.id, Role: "guest", ToleranceMS: &r.toleranceMS, State: r.state}
+		ack := message{Type: "joined", Room: r.id, Role: "guest", ToleranceMS: &r.toleranceMS, Mode: r.mode, State: r.state}
 		if owner {
 			if r.host != nil {
 				delete(r.members, r.host)
@@ -238,11 +260,22 @@ func (h *hub) handle(c *client, req request) {
 		}
 		version := uint64(1)
 		var seekVersion uint64
+		var pauseVersion uint64
+		sameSource := r.state != nil && r.state.playback.sameSource(*req.State)
 		if r.state != nil {
 			version = r.state.Version + 1
-			if r.state.playback.sameSource(*req.State) {
+			if sameSource {
 				seekVersion = r.state.SeekVersion
+				pauseVersion = r.state.PauseVersion
+				// Samples taken before the creator has applied a shared pause
+				// cannot move the authoritative clock or undo that pause.
+				if r.mode == modeShared && (*r.state.Paused != *req.State.Paused || req.Version < pauseVersion) {
+					return
+				}
 			}
+		}
+		if !sameSource {
+			r.sourceVersion = version
 		}
 		if req.Seek && req.State.Time != nil {
 			seekVersion = version
@@ -254,10 +287,39 @@ func (h *hub) handle(c *client, req request) {
 				recordedAt = r.state.RecordedAt
 			}
 		}
-		r.state = &snapshot{playback: *req.State, Version: version, RecordedAt: recordedAt, SeekVersion: seekVersion}
-		for member := range r.members {
-			member.send(message{Type: "state", State: r.state})
+		r.state = &snapshot{playback: *req.State, Version: version, RecordedAt: recordedAt,
+			SeekVersion: seekVersion, PauseVersion: pauseVersion}
+		r.broadcast()
+	case "pause":
+		r := c.room
+		if r == nil || r.mode != modeShared {
+			failure(c, "shared_required")
+			return
 		}
+		if _, joined := r.members[c]; !joined {
+			return
+		}
+		if req.Paused == nil || r.state == nil || req.Version < r.sourceVersion || req.Version > r.state.Version {
+			failure(c, "stale_playback")
+			return
+		}
+		if *r.state.Paused == *req.Paused {
+			return
+		}
+		next := *r.state
+		if next.Time != nil && !*next.Paused && !next.Buffering {
+			rate := 1.0
+			if next.Rate != nil {
+				rate = *next.Rate
+			}
+			position := min(86400, *next.Time+float64(max(0, now.UnixMilli()-next.RecordedAt))/1000*rate)
+			next.Time = &position
+		}
+		next.Paused, next.RecordedAt = req.Paused, now.UnixMilli()
+		next.Version++
+		next.PauseVersion = next.Version
+		r.state = &next
+		r.broadcast()
 	default:
 		failure(c, "unknown_command")
 	}

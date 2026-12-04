@@ -1,8 +1,10 @@
 import { kodik, site, videoHub, videoHubMedia } from "./adapters.js";
-import { playbackActions } from "./playback.js";
+import { isPaused, playbackActions } from "./playback.js";
 import { roomController } from "./rooms.js";
 
 const pending = new Set();
+const pauseWrites = new Map();
+chrome.tabs.onRemoved.addListener(tabId => pauseWrites.delete(tabId));
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const selectionKeys = ["season", "episode", "voice"];
 const selectionLabels = { season: "сезон", episode: "серия", voice: "перевод" };
@@ -10,9 +12,15 @@ const sourceMatches = (state, selection) => !state.fallbackVoice &&
   selectionKeys.every(key => state.selection[key] === selection[key]);
 
 function titleUrl(value) {
-  const url = new URL(value);
+  const message = "Откройте страницу аниме на BorutoBase и запустите расширение из этой вкладки.";
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(message);
+  }
   if (url.origin !== "https://borutobase.ru" || !/^\/anime-seriali\/[^/]+\.html$/.test(url.pathname)) {
-    throw new Error("Откройте страницу аниме на BorutoBase.");
+    throw new Error(message);
   }
   return url.origin + url.pathname;
 }
@@ -101,7 +109,30 @@ async function read(tabId, player, accept = () => true, url = null, options = {}
       // The title or iframe may be navigating while we poll.
     }
     return null;
-  }, options.error ?? "Плеер не подтвердил состояние. Проверьте выбранный вариант и загрузку страницы.");
+  }, options.error ?? "Плеер не подтвердил состояние. Проверьте выбранный вариант и загрузку страницы.", options.timeout);
+}
+
+async function setPaused(tabId, player, url, current, paused, matches, checkActive) {
+  const command = paused ? "pause" : "play";
+  const error = paused ? "Плеер не подтвердил паузу." :
+    "Плеер не подтвердил воспроизведение. Нажмите кнопку запуска в самом плеере.";
+  const verify = timeout => read(tabId, player, state =>
+    matches(state) && state.ready && state.paused === paused, url, { checkActive, error, timeout });
+  checkActive();
+  pauseWrites.set(tabId, { player, paused, until: Date.now() + 2000 });
+  try {
+    await send(current.adapter, command);
+    return await verify(current.adapter.mediaTarget ? 750 : 1800);
+  } catch (originalError) {
+    checkActive();
+    if (!current.adapter.mediaTarget || !current.state.ready) throw originalError;
+    try {
+      await inject(current.adapter.mediaTarget, videoHubMedia, [command, null]);
+    } catch {
+      throw new Error(error);
+    }
+    return verify(1800);
+  }
 }
 
 async function setSelection(tabId, url, current, key, value, checkActive) {
@@ -192,11 +223,18 @@ async function apply(tabId, currentUrl, snapshot, options = {}) {
 
   const room = options.playback;
   let latest = room?.() ?? { state: snapshot, position: time };
+  if (latest.personalPaused) {
+    if (current.state.ready && !current.state.paused) {
+      await setPaused(tabId, player, url, current, true, matches, checkActive);
+    }
+    return { message: "Личная пауза." };
+  }
   if (latest.position === null && (!room || !current.state.ready)) {
     return { message: "Сезон, серия и озвучка подтверждены. В снимке нет таймкода." };
   }
   checkActive();
   if (!current.state.ready) {
+    pauseWrites.set(tabId, { player, paused: false, until: Date.now() + 2000 });
     await send(current.adapter, "play");
     current = await read(tabId, player, state => matches(state) && state.ready, url, {
       checkActive,
@@ -205,24 +243,32 @@ async function apply(tabId, currentUrl, snapshot, options = {}) {
   }
   checkActive();
   latest = room?.() ?? latest;
+  const wantedPaused = isPaused(latest.state);
+  const checkPlayback = () => {
+    checkActive();
+    const updated = room?.();
+    if (updated && (updated.personalPaused || isPaused(updated.state) !== wantedPaused)) {
+      throw new Error("Состояние паузы изменилось. Применяется актуальное состояние.");
+    }
+  };
+  checkPlayback();
+  if (current.state.paused !== wantedPaused) {
+    current = await setPaused(tabId, player, url, current, wantedPaused, matches, checkPlayback);
+    latest = room?.() ?? latest;
+  }
   const actions = playbackActions(current.state, latest.state, latest.position,
     options.toleranceMs, !room || latest.explicitSeek, Date.now());
   const { adapter, state } = current;
   const seekIssuedAt = Date.now();
-  if (actions.paused && !state.paused) await send(adapter, "pause");
   if (actions.rate !== null) {
-    checkActive();
+    checkPlayback();
     await send(adapter, "rate", actions.rate);
   }
   if (actions.seek !== null) {
-    checkActive();
+    checkPlayback();
     await send(adapter, "seek", actions.seek);
   }
-  if (!actions.paused && state.paused) {
-    checkActive();
-    await send(adapter, "play");
-  }
-  if (actions.seek !== null || actions.paused !== state.paused || actions.rate !== null) {
+  if (actions.seek !== null || actions.rate !== null) {
     const confirmedSeek = sample => {
       if (actions.seek === null) return true;
       const advance = actions.paused ? 0 :
@@ -232,7 +278,7 @@ async function apply(tabId, currentUrl, snapshot, options = {}) {
     await read(tabId, player, sample => matches(sample) && sample.ready &&
       sample.paused === actions.paused &&
       (actions.rate === null || (sample.rate != null && Math.abs(sample.rate - actions.rate) <= 0.0001)) &&
-      confirmedSeek(sample), url, { checkActive });
+      confirmedSeek(sample), url, { checkActive: checkPlayback });
   }
   return {
     message: room ? "Состояние комнаты применено." : "Выбор и таймкод подтверждены.",
@@ -295,7 +341,10 @@ async function handle({ tabId, command, player, value }) {
   }
   if (!["play", "pause", "seek"].includes(command)) throw new Error("Неизвестная команда.");
   await send(adapter, command, value);
-  setTimeout(() => rooms.observe(tabId, { player: adapter.player }), 0);
+  setTimeout(() => rooms.observe(tabId, {
+    player: adapter.player, user: true,
+    paused: command === "pause" ? true : command === "play" ? false : undefined,
+  }), 0);
   return "Команда передана плееру.";
 }
 
@@ -306,7 +355,17 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       ? url.origin === "https://borutobase.ru" && message.player === "videohub"
       : (url.origin === "https://kodikplayer.com" && message.player === "kodik") ||
         (url.origin === "https://player.cdnvideohub.com" && message.player === "videohub");
-    if (valid) rooms.observe(sender.tab.id, message);
+    if (valid) {
+      const written = pauseWrites.get(sender.tab.id);
+      if (written?.player === message.player && typeof message.paused === "boolean") {
+        if (Date.now() <= written.until && !message.user && written.paused === message.paused) {
+          message = { ...message, paused: undefined };
+        } else {
+          pauseWrites.delete(sender.tab.id);
+        }
+      }
+      rooms.observe(sender.tab.id, message);
+    }
     return false;
   }
   if (sender.url !== chrome.runtime.getURL("popup.html")) return false;
@@ -315,7 +374,9 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       if (message.command === "room-create" || message.command === "room-join") {
         titleUrl((await chrome.tabs.get(message.tabId)).url);
       }
-      return rooms.command(message);
+      const result = await rooms.command(message);
+      if (message.command !== "room-info") pauseWrites.delete(message.tabId);
+      return result;
     })().then(result => reply({ result }), error => reply({ error: error.message }));
     return true;
   }

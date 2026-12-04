@@ -1,4 +1,4 @@
-import { positionAt } from "./playback.js";
+import { isPaused, positionAt } from "./playback.js";
 
 const roomKey = tabId => `room:${tabId}`;
 const pollMs = 1500;
@@ -13,10 +13,18 @@ const labels = {
   room_full: "Комната заполнена.",
   invalid_state: "Сервер отклонил состояние плеера.",
   host_required: "Публиковать состояние может только ведущий.",
+  invalid_mode: "Выберите режим комнаты.",
+  shared_required: "Общая пауза доступна в режиме «Все равны».",
+  stale_playback: "Источник изменился. Повторите действие в плеере.",
 };
 
-function serverURL(value) {
-  const url = new URL(value.trim());
+function serverURL(value, invalidMessage) {
+  let url;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    throw new Error(invalidMessage);
+  }
   const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
   if ((url.protocol !== "https:" && !(local && url.protocol === "http:")) || url.username || url.password) {
     throw new Error("Укажите HTTPS-адрес сервера. HTTP доступен для localhost.");
@@ -25,10 +33,11 @@ function serverURL(value) {
 }
 
 function joinConfig(invitation) {
-  const url = serverURL(invitation);
+  const invalidMessage = "Вставьте полную ссылку-приглашение.";
+  const url = serverURL(invitation, invalidMessage);
   const room = url.hash.slice(1);
   if (url.pathname !== "/join" || !/^[\w-]{24}$/.test(room)) {
-    throw new Error("Вставьте полную ссылку-приглашение.");
+    throw new Error(invalidMessage);
   }
   return { origin: url.origin, room };
 }
@@ -41,10 +50,10 @@ export function roomController({ capture, synchronize }) {
     }
   });
 
-  function start(tabId, config, toleranceMs) {
+  function start(tabId, config, settings) {
     const r = {
       config, status: "connecting", retryMs: 1000, clock: 0,
-      seekCount: 0, reportedSeek: 0, appliedSeek: 0,
+      seekCount: 0, reportedSeek: 0, appliedSeek: 0, personalPaused: false,
     };
     rooms.set(tabId, r);
     const active = () => rooms.get(tabId) === r;
@@ -56,10 +65,24 @@ export function roomController({ capture, synchronize }) {
 
     r.observe = event => {
       if (r.status !== "connected" || (r.state && r.state.player !== event.player)) return;
-      if (r.role === "host" && !r.restore) {
+      const source = sourceKey(r.state);
+      let pauseChanged = false;
+      const paused = event.ended && r.role === "host" ? true : event.paused;
+      if (typeof paused === "boolean" && (!r.syncing || event.user) && !r.restore &&
+          source && (r.role === "host" || r.appliedSource === source)) {
+        if (r.mode === "shared") {
+          r.pauseIntent = { paused, source, version: r.state.version };
+          pauseChanged = true;
+        } else if (r.role === "guest" && r.personalPaused !== paused &&
+            (!paused || !isPaused(r.state))) {
+          r.personalPaused = paused;
+          pauseChanged = true;
+        }
+      }
+      if (r.role === "host" && !r.restore && !r.syncing) {
         if (event.seek) r.seekCount++;
         kick();
-      } else if (r.role === "guest" && event.ready && !r.busy) {
+      } else if (r.role === "guest" && (pauseChanged || (event.ready && !r.busy))) {
         kick();
       }
     };
@@ -76,26 +99,48 @@ export function roomController({ capture, synchronize }) {
       try {
         const tab = await chrome.tabs.get(tabId);
         if (tab.status !== "complete") return;
+        if (r.pauseIntent) {
+          const intent = r.pauseIntent;
+          r.pauseIntent = null;
+          if (current() && intent.source === source && socket.readyState === WebSocket.OPEN) {
+            const sample = await capture(tabId);
+            if (r.pauseIntent) return;
+            if (current() && sourceKey(sample.state) === source) {
+              socket.send(JSON.stringify({ type: "pause", paused: intent.paused, version: intent.version }));
+              return;
+            }
+          }
+        }
         if (host && !r.restore) {
           const seekCount = r.seekCount;
           const sample = await capture(tabId);
-          if (live() && !r.restore && socket.readyState === WebSocket.OPEN) {
+          if (!live() || r.restore || r.pauseIntent) return;
+          const needsSharedPause = r.mode === "shared" && state &&
+            sourceKey(sample.state) === sourceKey(r.state) && sample.state.paused !== r.state.paused;
+          if (!needsSharedPause && socket.readyState === WebSocket.OPEN) {
             const seek = seekCount > r.reportedSeek && sample.state.time !== null;
             socket.send(JSON.stringify({
               type: "publish",
               state: sample.state,
               sampledAt: Number.isFinite(sample.sampledAt) ? Math.round(sample.sampledAt + r.clock) : 0,
+              version: state?.version ?? 0,
               seek,
             }));
             if (seek) r.reportedSeek = seekCount;
+            r.issue = null;
+            return;
           }
-        } else if (state) {
+        }
+        if (state && current()) {
+          r.syncing = true;
           const result = await synchronize(tabId, state, r.toleranceMs, () => ({
-            state: r.state,
+            state: host ? { ...r.state, buffering: false } : r.state,
             position: positionAt(r.state, Date.now() + r.clock),
             explicitSeek: (r.state.seekVersion ?? 0) > r.appliedSeek,
+            personalPaused: !host && r.personalPaused,
           }), current);
           if (current()) {
+            r.appliedSource = source;
             if (result.seekVersion) r.appliedSeek = Math.max(r.appliedSeek, result.seekVersion);
             if (host) r.restore = false;
           }
@@ -104,6 +149,7 @@ export function roomController({ capture, synchronize }) {
       } catch (error) {
         if (host ? live() : current()) r.issue = error.message;
       } finally {
+        r.syncing = false;
         r.busy = false;
         if (r.queued) {
           r.queued = false;
@@ -127,7 +173,7 @@ export function roomController({ capture, synchronize }) {
         if (!active()) return;
         ping();
         send(config.room ? { type: "join", room: config.room, hostToken: config.hostToken } :
-          { type: "create", toleranceMs });
+          { type: "create", ...settings });
         heartbeat = setInterval(ping, 15_000);
       });
       socket.addEventListener("message", event => {
@@ -137,7 +183,15 @@ export function roomController({ capture, synchronize }) {
           r.clock = msg.serverTime - (Date.now() + msg.clientTime) / 2;
         }
         if (msg.type === "joined") {
+          if (settings?.mode === "shared" && msg.mode !== "shared") {
+            r.status = "failed";
+            r.issue = "Обновите сервер MarySync для режима «Все равны».";
+            clearInterval(r.poll);
+            socket.close();
+            return;
+          }
           r.role = msg.role;
+          r.mode = msg.mode ?? "host";
           r.toleranceMs = msg.toleranceMs;
           r.state = msg.state;
           r.restore = msg.role === "host" && Boolean(msg.state);
@@ -150,8 +204,9 @@ export function roomController({ capture, synchronize }) {
           kick();
         }
         if (msg.type === "state" && (!r.state || msg.state.version > r.state.version)) {
+          const pauseChanged = msg.state.pauseVersion !== r.state?.pauseVersion;
           r.state = msg.state;
-          if (r.role === "guest") kick();
+          if (r.role === "guest" || (r.mode === "shared" && pauseChanged)) kick();
         }
         if (msg.type === "error") {
           r.issue = labels[msg.code] ?? "Сервер отклонил команду.";
@@ -165,6 +220,7 @@ export function roomController({ capture, synchronize }) {
       });
       socket.addEventListener("close", () => {
         clearInterval(heartbeat);
+        r.pauseIntent = null;
         if (!active() || r.status === "failed") return;
         if (!config.room && r.status === "connecting") {
           r.status = "failed";
@@ -204,17 +260,20 @@ export function roomController({ capture, synchronize }) {
       if (!r) return null;
       return {
         role: r.role, status: r.status, issue: r.issue, toleranceMs: r.toleranceMs,
+        mode: r.mode, personalPaused: r.personalPaused,
         buffering: Boolean(r.state?.buffering),
         invitation: r.config.room ? `${r.config.origin}/join#${r.config.room}` : null,
       };
     }
     if (r && r.status !== "failed") throw new Error("Сначала выйдите из текущей комнаты.");
     if (command === "room-create") {
-      const url = serverURL(value.server);
+      const url = serverURL(value.server, "Укажите полный адрес сервера, например https://marysync.example.com.");
       if (!Number.isSafeInteger(value.toleranceMs) || value.toleranceMs < 0) {
         throw new Error("Укажите неотрицательное допустимое расхождение.");
       }
-      start(tabId, { origin: url.origin }, value.toleranceMs);
+      const mode = value.mode ?? "host";
+      if (!["host", "shared"].includes(mode)) throw new Error(labels.invalid_mode);
+      start(tabId, { origin: url.origin }, { toleranceMs: value.toleranceMs, mode });
     } else if (command === "room-join") {
       start(tabId, joinConfig(value));
     }

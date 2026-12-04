@@ -156,13 +156,15 @@ export async function kodik(command, value) {
   return { ok: true };
 }
 
-export function videoHubMedia(command, value) {
+export async function videoHubMedia(command, value) {
   const videos = [...document.querySelectorAll("video")].filter(
     video => video.currentSrc && video.readyState > 0 && video.getClientRects().length > 0,
   );
   const video = videos.find(video => !video.paused) ?? videos[0];
   if (!video) return null;
   if (command === "rate") video.playbackRate = value;
+  if (command === "pause") video.pause();
+  if (command === "play") await video.play();
   return {
     time: video.currentTime,
     duration: video.duration,

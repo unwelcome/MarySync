@@ -4,7 +4,19 @@ const buttons = [...document.querySelectorAll("details button")];
 const stored = await chrome.storage.session.get(["snapshot", "lastServer"]);
 if (stored.snapshot) snapshot.value = JSON.stringify(stored.snapshot, null, 2);
 const server = document.querySelector("#server");
-if (stored.lastServer) server.value = stored.lastServer;
+const { roomServer } = await chrome.storage.local.get("roomServer");
+server.value = roomServer || stored.lastServer || "https://marysync.4aik.tech";
+const serverAddress = document.querySelector("#server-address");
+const changeServer = document.querySelector("#change-server");
+const serverEditor = document.querySelector("#server-editor");
+const showServer = () => { serverAddress.textContent = server.value.trim(); };
+showServer();
+server.addEventListener("input", showServer);
+changeServer.addEventListener("click", () => {
+  serverEditor.hidden = !serverEditor.hidden;
+  changeServer.setAttribute("aria-expanded", String(!serverEditor.hidden));
+  if (!serverEditor.hidden) server.focus();
+});
 
 const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
 
@@ -37,8 +49,11 @@ async function refreshRoom() {
     connected: `${info.role === "host" ? "Ведущий" : "Участник"} · допуск ${info.toleranceMs / 1000} сек.`,
     failed: "Подключение не установлено.",
   }[info.status] + (info.issue ? ` ${info.issue}` : "") : "";
-  const roomText = info?.status === "connected" && info.buffering
-    ? `${text} Ведущий загружает видео.` : text;
+  const roomText = info?.status === "connected"
+    ? `${text} · ${info.mode === "shared" ? "Все равны" : "Ведущий и зрители"}` +
+      (info.personalPaused ? " · Личная пауза" : "") +
+      (info.buffering ? " Ведущий загружает видео." : "")
+    : text;
   if (!copying && roomText !== roomStatus.textContent) roomStatus.textContent = roomText;
 }
 
@@ -48,7 +63,7 @@ async function changeRoom(command, value) {
   roomError.textContent = "";
   try {
     await request(command, value);
-    if (command === "room-create") await chrome.storage.session.set({ lastServer: server.value });
+    if (command === "room-create") await chrome.storage.local.set({ roomServer: server.value });
   } catch (error) {
     roomError.textContent = error.message;
   } finally {
@@ -60,7 +75,13 @@ async function changeRoom(command, value) {
 document.querySelector("#create-room").addEventListener("submit", event => {
   event.preventDefault();
   const seconds = document.querySelector("#tolerance").valueAsNumber;
-  void changeRoom("room-create", { server: server.value, toleranceMs: Math.round(seconds * 1000) });
+  server.value = server.value.trim();
+  showServer();
+  void changeRoom("room-create", {
+    server: server.value,
+    toleranceMs: Math.round(seconds * 1000),
+    mode: document.querySelector("#room-mode").value,
+  });
 });
 document.querySelector("#join-room").addEventListener("submit", event => {
   event.preventDefault();

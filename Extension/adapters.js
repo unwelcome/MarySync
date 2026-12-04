@@ -1,8 +1,8 @@
 // These functions are passed to chrome.scripting and run in the target document.
 export function site(player, activate) {
-  const active = document.querySelector(".player-block.active")?.id;
+  const activePlayer = () => document.querySelector(".player-block.active")?.id;
   const id = player === "kodik" ? "player-alt" : "player-online";
-  if (activate && active !== id) {
+  if (activate && activePlayer() !== id) {
     const button = document.querySelector(
       player === "kodik" ? ".player-btn[onclick*=alt]" : ".player-btn[onclick*=online]",
     );
@@ -10,7 +10,7 @@ export function site(player, activate) {
     button.click();
   }
   return {
-    active: active === "player-alt" ? "kodik" : "videohub",
+    active: { "player-alt": "kodik", "player-online": "videohub" }[activePlayer()] ?? null,
     frames: [...document.querySelectorAll("#player-alt iframe[src]")]
       .map(frame => frame.src)
       .filter(src => new URL(src).hostname === "kodikplayer.com"),
@@ -36,6 +36,21 @@ export async function videoHub(command, value) {
       ready: Boolean(state.isIframePlayerInit && !state.isShowAdPlayer && api.getDuration() > 0),
     };
   }
+  if (command === "checkSource") {
+    const season = value.season === null ? null :
+      state.seasons?.[value.season] ??
+      (String(state.currentSeason?.name) === value.season ? state.currentSeason : null);
+    if (value.season !== null && !season) return { error: `Сезон «${value.season}» недоступен в VideoHub.` };
+    const episode = value.episode === null ? null : season?.episodes?.[value.episode] ??
+      (season === state.currentSeason && String(state.currentEpisode?.name) === value.episode
+        ? state.currentEpisode : null);
+    if (value.episode !== null && !episode) return { error: `Серия «${value.episode}» недоступна в сезоне «${value.season}» в VideoHub.` };
+    const voices = episode ? episode.voices : state.voices;
+    if (value.voice !== null && voices && !Object.hasOwn(voices, value.voice)) {
+      return { error: `Перевод «${value.voice}» недоступен для этой серии в VideoHub.` };
+    }
+    return { ok: true };
+  }
   if (command === "season") {
     if (!state.seasons?.[value]) return { error: "Сезон недоступен в VideoHub." };
     api.selectSeason(value);
@@ -46,7 +61,7 @@ export async function videoHub(command, value) {
   }
   if (command === "voice") {
     const voice = player.navigationController?.resolveVoice(value);
-    if (!voice) return { error: "Озвучка недоступна для этой серии VideoHub." };
+    if (!voice) return { error: `Перевод «${value}» недоступен для этой серии в VideoHub.` };
     player.setVoice(voice, api.isPlaying());
   }
   if (command === "play") api.play();
@@ -63,15 +78,20 @@ export async function kodik(command, value) {
   };
   const video = document.querySelector(".player_box video, video");
   const selectedEpisode = controls.episode?.selectedOptions[0];
-  if (!controls.episode && !controls.voice && !video) return null;
+  if (!controls.episode && !controls.voice && !video && window.translationId == null) return null;
+
+  const optionFor = (control, id) => control && [...control.options].find(
+    option => option.value === id && !option.disabled,
+  );
 
   if (command === "read") {
     return {
       selection: {
         season: controls.season?.value ?? null,
         episode: controls.episode?.value ?? null,
-        voice: controls.voice?.value ?? (window.translationId == null ? null : String(window.translationId)),
+        voice: window.translationId == null ? controls.voice?.value ?? null : String(window.translationId),
       },
+      canSelectTranslation: Boolean(controls.voice),
       // Kodik can offer an episode with a fallback translation.
       fallbackVoice: selectedEpisode?.dataset.otherTranslation === "true"
         ? selectedEpisode.dataset.translationTitle || "другая озвучка"
@@ -83,10 +103,22 @@ export async function kodik(command, value) {
         !document.querySelector(".is-ad-playing, .is-splash.is-ad")),
     };
   }
-  if (Object.hasOwn(controls, command)) {
+  if (command === "translationSource") {
+    const option = optionFor(controls.voice, value.voice);
+    if (!option) return { error: `Перевод № ${value.voice} недоступен в текущем сезоне Kodik.` };
+    // The translation handler reads both selectors before navigating.
+    // Firing the episode handler first would load the previous translation.
+    const episode = optionFor(controls.episode, value.episode);
+    if (episode) controls.episode.value = episode.value;
+    controls.voice.value = option.value;
+    controls.voice.dispatchEvent(new Event("change", { bubbles: true }));
+    return { ok: true };
+  }
+  if (command === "season" || command === "episode") {
     const select = controls[command];
-    const option = select && [...select.options].find(item => item.value === value && !item.disabled);
-    if (!option) return { error: `Kodik: вариант «${value}» недоступен (${command}).` };
+    const option = optionFor(select, value);
+    const label = command === "season" ? "Сезон" : "Серия";
+    if (!option) return { error: `${label} «${value}» недоступен в Kodik.` };
     if (command === "episode" && option.dataset.otherTranslation === "true") {
       return { error: `Для этой серии Kodik предлагает другую озвучку: ${option.dataset.translationTitle || "без названия"}.` };
     }

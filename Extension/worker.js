@@ -3,6 +3,10 @@ import { roomController } from "./rooms.js";
 
 const pending = new Set();
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+const selectionKeys = ["season", "episode", "voice"];
+const selectionLabels = { season: "сезон", episode: "серия", voice: "перевод" };
+const sourceMatches = (state, selection) => !state.fallbackVoice &&
+  selectionKeys.every(key => state.selection[key] === selection[key]);
 
 function titleUrl(value) {
   const url = new URL(value);
@@ -21,6 +25,7 @@ async function locate(tabId, player, activate = false) {
   const page = await inject({ tabId }, site, [player, activate]);
   if (!page) throw new Error("На странице нет вкладки нужного плеера.");
   player ??= page.active;
+  if (!player || page.active !== player) return null;
   if (player === "videohub") {
     return { player, target: { tabId }, func: videoHub, world: "MAIN" };
   }
@@ -56,8 +61,9 @@ async function waitFor(probe, error, timeout = 6000) {
   throw new Error(error);
 }
 
-async function read(tabId, player, accept = () => true, url = null) {
+async function read(tabId, player, accept = () => true, url = null, options = {}) {
   return waitFor(async () => {
+    options.checkActive?.();
     try {
       if (url && titleUrl((await chrome.tabs.get(tabId)).url) !== url) return null;
       const adapter = await locate(tabId, player);
@@ -67,51 +73,93 @@ async function read(tabId, player, accept = () => true, url = null) {
       // The title or iframe may be navigating while we poll.
     }
     return null;
-  }, "Плеер не подтвердил состояние. Проверьте выбранный вариант и загрузку страницы.");
+  }, options.error ?? "Плеер не подтвердил состояние. Проверьте выбранный вариант и загрузку страницы.");
 }
 
 async function setSelection(tabId, url, current, key, value, checkActive) {
   if (value === current.state.selection[key]) return current;
-  if (value === null) throw new Error(`У сохранённого варианта отсутствует поле ${key}.`);
+  const label = selectionLabels[key];
+  if (value === null) throw new Error(`Снимок и плеер расходятся по полю «${label}».`);
   const { adapter } = current;
   checkActive();
   await send(adapter, key, value);
   return read(tabId, adapter.player, (state, next) =>
     state.selection[key] === value && (adapter.player !== "kodik" ||
-      adapter.target.documentIds[0] !== next.target.documentIds[0]), url);
+      adapter.target.documentIds[0] !== next.target.documentIds[0]), url, {
+    checkActive,
+    error: `Плеер не подтвердил выбор: ${label} «${value}».`,
+  });
+}
+
+async function applySource(tabId, url, player, selection, checkActive) {
+  let current = await read(tabId, player, undefined, url, { checkActive });
+  if (sourceMatches(current.state, selection)) return current;
+  if (player === "videohub") {
+    checkActive();
+    await send(current.adapter, "checkSource", selection);
+    for (const key of selectionKeys) {
+      current = await setSelection(tabId, url, current, key, selection[key], checkActive);
+    }
+    return current;
+  }
+
+  current = await setSelection(tabId, url, current, "season", selection.season, checkActive);
+  if (sourceMatches(current.state, selection)) return current;
+  if (selection.voice === null ||
+      (!current.state.canSelectTranslation && current.state.selection.voice === selection.voice)) {
+    return setSelection(tabId, url, current, "episode", selection.episode, checkActive);
+  }
+  checkActive();
+  const previous = current.adapter.target.documentIds[0];
+  await send(current.adapter, "translationSource", selection);
+  current = await read(tabId, player, (_, adapter) => adapter.target.documentIds[0] !== previous, url, {
+    checkActive,
+    error: `Kodik не загрузил перевод № ${selection.voice}.`,
+  });
+  if (current.state.selection.voice !== selection.voice || current.state.fallbackVoice) {
+    const actual = current.state.fallbackVoice ?? current.state.selection.voice ?? "неизвестен";
+    throw new Error(`Kodik не подтвердил перевод № ${selection.voice} для серии «${selection.episode ?? "—"}». Выбранный перевод: ${actual}.`);
+  }
+  if (current.state.selection.season !== selection.season) {
+    throw new Error(`Перевод № ${selection.voice} не загрузился в сезоне «${selection.season}».`);
+  }
+  return setSelection(tabId, url, current, "episode", selection.episode, checkActive);
 }
 
 async function apply(tabId, currentUrl, snapshot, options = {}) {
   const url = titleUrl(snapshot.url);
   const { player, selection, time, paused } = snapshot;
   if (!["kodik", "videohub"].includes(player) || !selection ||
-      !["season", "episode", "voice"].every(key =>
+      !selectionKeys.every(key =>
         selection[key] === null || (typeof selection[key] === "string" && selection[key].length > 0),
       ) || (time !== null && (!Number.isFinite(time) || time < 0)) ||
       typeof paused !== "boolean") {
     throw new Error("Некорректный снимок состояния.");
   }
   const checkActive = () => {
-    if (options.active && !options.active()) throw new Error("Подключение к комнате прервано.");
+    if (options.active && !options.active()) throw new Error("Выбор в комнате изменился или связь прервалась.");
   };
 
   checkActive();
   if (url !== currentUrl) {
     await chrome.tabs.update(tabId, { url });
     await waitFor(async () => {
+      checkActive();
       const tab = await chrome.tabs.get(tabId);
       return tab.status === "complete" && tab.url && titleUrl(tab.url) === url;
     }, "Страница сезона или тайтла не загрузилась.", 10000);
   }
   checkActive();
   await locate(tabId, player, true);
-  let current = await read(tabId, player, undefined, url);
-  // Changing the season or episode can reset the translation in VideoHub.
-  // Kodik builds its episode list around the current translation.
-  const order = player === "kodik" ? ["season", "voice", "episode"] : ["season", "episode", "voice"];
-  for (const key of order) current = await setSelection(tabId, url, current, key, selection[key], checkActive);
-  const matches = state => order.every(key => state.selection[key] === selection[key]) && !state.fallbackVoice;
-  if (!matches(current.state)) throw new Error("Плеер выбрал другой сезон, серию или озвучку.");
+  let current = await applySource(tabId, url, player, selection, checkActive);
+  const matches = state => sourceMatches(state, selection);
+  if (current.state.fallbackVoice) {
+    throw new Error(`Запрошенный перевод недоступен. Kodik предлагает «${current.state.fallbackVoice}».`);
+  }
+  const mismatch = selectionKeys.find(key => current.state.selection[key] !== selection[key]);
+  if (mismatch) {
+    throw new Error(`Плеер не подтвердил выбор: ${selectionLabels[mismatch]} «${selection[mismatch] ?? "отсутствует"}».`);
+  }
 
   if (time === null) {
     if (options.clock && current.state.ready && paused !== current.state.paused) {
@@ -122,7 +170,7 @@ async function apply(tabId, currentUrl, snapshot, options = {}) {
   }
   checkActive();
   if (!current.state.ready) await send(current.adapter, "play");
-  current = await read(tabId, player, state => matches(state) && state.ready, url);
+  current = await read(tabId, player, state => matches(state) && state.ready, url, { checkActive });
   checkActive();
   const expected = () => Math.min(options.clock ? options.clock() : time, current.state.duration);
   const target = expected();
@@ -139,7 +187,7 @@ async function apply(tabId, currentUrl, snapshot, options = {}) {
   if (!seek && paused === current.state.paused) return "Плеер синхронизирован.";
   await read(tabId, player, state =>
     matches(state) && state.ready && state.paused === paused &&
-    (Boolean(options.clock) || !seek || Math.abs(state.time - expected()) <= 1), url);
+    (Boolean(options.clock) || !seek || Math.abs(state.time - expected()) <= 1), url, { checkActive });
   return options.clock ? "Состояние комнаты применено." : "Выбор и таймкод подтверждены.";
 }
 

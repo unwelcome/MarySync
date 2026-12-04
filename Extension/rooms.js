@@ -1,5 +1,8 @@
 const roomKey = tabId => `room:${tabId}`;
 const pollMs = 1500;
+const sourceKey = state => state && JSON.stringify([
+  state.url, state.player, state.selection.season, state.selection.episode, state.selection.voice,
+]);
 const labels = {
   room_missing: "Комната закрыта или ссылка устарела.",
   invalid_host_token: "Сервер отклонил ключ ведущего.",
@@ -44,9 +47,11 @@ export function roomController({ capture, synchronize }) {
     async function tick() {
       if (!active() || r.busy || r.status !== "connected") return;
       const state = r.state;
+      const source = sourceKey(state);
       const host = r.role === "host";
       const socket = r.socket;
       const live = () => active() && r.status === "connected" && r.socket === socket;
+      const current = () => live() && sourceKey(r.state) === source;
       r.busy = true;
       try {
         const tab = await chrome.tabs.get(tabId);
@@ -60,12 +65,12 @@ export function roomController({ capture, synchronize }) {
           await synchronize(tabId, state, r.toleranceMs, () => {
             const elapsed = Math.max(0, Date.now() + r.clock - state.recordedAt) / 1000;
             return state.time === null || state.paused ? state.time : state.time + elapsed;
-          }, live);
-          if (host && live()) r.restore = false;
+          }, current);
+          if (host && current()) r.restore = false;
         }
         if (live()) r.issue = null;
       } catch (error) {
-        if (live()) r.issue = error.message;
+        if (host ? live() : current()) r.issue = error.message;
       } finally {
         r.busy = false;
       }

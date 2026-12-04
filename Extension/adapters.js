@@ -163,6 +163,7 @@ export async function videoHubMedia(command, value) {
   const video = videos.find(video => !video.paused) ?? videos[0];
   if (!video) return null;
   if (command === "rate") video.playbackRate = value;
+  if (command === "seek") video.currentTime = value;
   if (command === "pause") video.pause();
   if (command === "play") await video.play();
   return {

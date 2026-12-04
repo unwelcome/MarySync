@@ -14,7 +14,7 @@ const labels = {
   invalid_state: "Сервер отклонил состояние плеера.",
   host_required: "Публиковать состояние может только ведущий.",
   invalid_mode: "Выберите режим комнаты.",
-  shared_required: "Общая пауза доступна в режиме «Все равны».",
+  shared_required: "Общая пауза доступна в режиме «Совместно».",
   stale_playback: "Источник изменился. Повторите действие в плеере.",
 };
 
@@ -65,24 +65,34 @@ export function roomController({ capture, synchronize }) {
 
     r.observe = event => {
       if (r.status !== "connected" || (r.state && r.state.player !== event.player)) return;
+      if (event.interaction) {
+        r.interactedAt = Date.now();
+        return;
+      }
       const source = sourceKey(r.state);
       let pauseChanged = false;
       const paused = event.ended && r.role === "host" ? true : event.paused;
-      if (typeof paused === "boolean" && (!r.syncing || event.user) && !r.restore &&
-          source && (r.role === "host" || r.appliedSource === source)) {
-        if (r.mode === "shared") {
-          r.pauseIntent = { paused, source, version: r.state.version };
+      const user = event.user || Date.now() - r.interactedAt < 700;
+      if (typeof paused === "boolean" && !r.restore && source) {
+        if (r.mode === "shared" && paused !== r.state.paused && (paused || !r.state.buffering)) {
+          r.pauseIntent = { paused, source, version: r.state.version, user };
           pauseChanged = true;
-        } else if (r.role === "guest" && r.personalPaused !== paused &&
-            (!paused || !isPaused(r.state))) {
-          r.personalPaused = paused;
-          pauseChanged = true;
+        } else if (r.mode === "host" && r.role === "guest" && (!r.syncing || user)) {
+          if (r.personalPaused !== paused && (!paused || !isPaused(r.state))) {
+            r.personalPaused = paused;
+            pauseChanged = true;
+          }
+          if (!paused && isPaused(r.state) && (user || !r.pauseSeek)) {
+            r.pauseSeek = null;
+            r.snapToPause = true;
+            pauseChanged = true;
+          }
         }
       }
       if (r.role === "host" && !r.restore && !r.syncing) {
         if (event.seek) r.seekCount++;
         kick();
-      } else if (r.role === "guest" && (pauseChanged || (event.ready && !r.busy))) {
+      } else if (pauseChanged || (r.role === "guest" && event.ready && !r.busy)) {
         kick();
       }
     };
@@ -103,9 +113,15 @@ export function roomController({ capture, synchronize }) {
           const intent = r.pauseIntent;
           r.pauseIntent = null;
           if (current() && intent.source === source && socket.readyState === WebSocket.OPEN) {
-            const sample = await capture(tabId);
+            let sample = await capture(tabId);
+            if (!intent.user && sourceKey(sample.state) === source && sample.state.paused !== intent.paused && !r.pauseIntent) {
+              await new Promise(resolve => setTimeout(resolve, 125));
+              if (!current() || r.pauseIntent) return;
+              sample = await capture(tabId);
+            }
             if (r.pauseIntent) return;
-            if (current() && sourceKey(sample.state) === source) {
+            if (current() && sourceKey(sample.state) === source &&
+                (intent.user || sample.state.paused === intent.paused)) {
               socket.send(JSON.stringify({ type: "pause", paused: intent.paused, version: intent.version }));
               return;
             }
@@ -133,14 +149,24 @@ export function roomController({ capture, synchronize }) {
         }
         if (state && current()) {
           r.syncing = true;
-          const result = await synchronize(tabId, state, r.toleranceMs, () => ({
-            state: host ? { ...r.state, buffering: false } : r.state,
-            position: positionAt(r.state, Date.now() + r.clock),
-            explicitSeek: (r.state.seekVersion ?? 0) > r.appliedSeek,
-            personalPaused: !host && r.personalPaused,
-          }), current);
+          const result = await synchronize(tabId, state, r.toleranceMs, () => {
+            const playback = host ? { ...r.state, buffering: false } : r.state;
+            const position = positionAt(r.state, Date.now() + r.clock);
+            const pauseKey = isPaused(playback)
+              ? JSON.stringify([source, playback.pauseVersion, playback.seekVersion])
+              : null;
+            return {
+              state: playback, position,
+              explicitSeek: (r.state.seekVersion ?? 0) > r.appliedSeek,
+              personalPaused: !host && r.personalPaused,
+              snapToPause: r.snapToPause,
+              pauseSeekAttempted: pauseKey !== null && r.pauseSeek === pauseKey,
+              markPauseSeek() { r.pauseSeek = pauseKey; },
+            };
+          }, () => current() && !r.pauseIntent);
           if (current()) {
-            r.appliedSource = source;
+            if (!isPaused(r.state)) r.pauseSeek = null;
+            r.snapToPause = false;
             if (result.seekVersion) r.appliedSeek = Math.max(r.appliedSeek, result.seekVersion);
             if (host) r.restore = false;
           }
@@ -183,9 +209,9 @@ export function roomController({ capture, synchronize }) {
           r.clock = msg.serverTime - (Date.now() + msg.clientTime) / 2;
         }
         if (msg.type === "joined") {
-          if (settings?.mode === "shared" && msg.mode !== "shared") {
+          if ((config.mode ?? settings?.mode) === "shared" && msg.mode !== "shared") {
             r.status = "failed";
-            r.issue = "Обновите сервер MarySync для режима «Все равны».";
+            r.issue = "Сервер не подтвердил режим «Совместно». Обновите сервер MarySync и создайте новую комнату.";
             clearInterval(r.poll);
             socket.close();
             return;
@@ -199,6 +225,7 @@ export function roomController({ capture, synchronize }) {
           r.retryMs = 1000;
           r.issue = null;
           config.room = msg.room;
+          config.mode = r.mode;
           config.hostToken = msg.hostToken;
           void chrome.storage.session.set({ [roomKey(tabId)]: config });
           kick();
@@ -206,6 +233,10 @@ export function roomController({ capture, synchronize }) {
         if (msg.type === "state" && (!r.state || msg.state.version > r.state.version)) {
           const pauseChanged = msg.state.pauseVersion !== r.state?.pauseVersion;
           r.state = msg.state;
+          if (!isPaused(r.state)) {
+            r.pauseSeek = null;
+            r.snapToPause = false;
+          }
           if (r.role === "guest" || (r.mode === "shared" && pauseChanged)) kick();
         }
         if (msg.type === "error") {

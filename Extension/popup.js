@@ -6,12 +6,8 @@ if (stored.snapshot) snapshot.value = JSON.stringify(stored.snapshot, null, 2);
 const server = document.querySelector("#server");
 const { roomServer } = await chrome.storage.local.get("roomServer");
 server.value = roomServer || stored.lastServer || "https://marysync.4aik.tech";
-const serverAddress = document.querySelector("#server-address");
 const changeServer = document.querySelector("#change-server");
 const serverEditor = document.querySelector("#server-editor");
-const showServer = () => { serverAddress.textContent = server.value.trim(); };
-showServer();
-server.addEventListener("input", showServer);
 changeServer.addEventListener("click", () => {
   serverEditor.hidden = !serverEditor.hidden;
   changeServer.setAttribute("aria-expanded", String(!serverEditor.hidden));
@@ -27,6 +23,7 @@ async function request(command, value = null, player = null) {
 }
 
 const roomForms = document.querySelector("#room-forms");
+const roomTabs = [...roomForms.querySelectorAll('[role="tab"]')];
 const roomActions = document.querySelector("#room-actions");
 const roomStatus = document.querySelector("#room-status");
 const roomError = document.querySelector("#room-error");
@@ -34,6 +31,28 @@ const copyInvite = document.querySelector("#copy-invite");
 let invitation;
 let copying = false;
 let roomRequest = false;
+
+function selectRoomTab(selected) {
+  for (const button of roomTabs) {
+    const active = button === selected;
+    button.setAttribute("aria-selected", String(active));
+    button.tabIndex = active ? 0 : -1;
+    document.getElementById(button.getAttribute("aria-controls")).hidden = !active;
+  }
+  roomError.textContent = "";
+}
+
+for (const button of roomTabs) {
+  button.addEventListener("click", () => selectRoomTab(button));
+  button.addEventListener("keydown", event => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const next = event.key === "Home" ? roomTabs[0] :
+      event.key === "End" ? roomTabs.at(-1) : roomTabs.find(tab => tab !== button);
+    selectRoomTab(next);
+    next.focus();
+  });
+}
 
 async function refreshRoom() {
   if (roomRequest) return;
@@ -46,13 +65,14 @@ async function refreshRoom() {
   const text = info ? {
     connecting: "Подключение…",
     reconnecting: "Связь потеряна. Восстанавливаем подключение…",
-    connected: `${info.role === "host" ? "Ведущий" : "Участник"} · допуск ${info.toleranceMs / 1000} сек.`,
+    connected: info.mode === "shared" ? "Совместно" :
+      `Ведущий и зрители · ${info.role === "host" ? "Ведущий" : "Зритель"}`,
     failed: "Подключение не установлено.",
   }[info.status] + (info.issue ? ` ${info.issue}` : "") : "";
   const roomText = info?.status === "connected"
-    ? `${text} · ${info.mode === "shared" ? "Все равны" : "Ведущий и зрители"}` +
+    ? `${text} · допуск ${info.toleranceMs / 1000} сек.` +
       (info.personalPaused ? " · Личная пауза" : "") +
-      (info.buffering ? " Ведущий загружает видео." : "")
+      (info.buffering ? " Буферизация видео." : "")
     : text;
   if (!copying && roomText !== roomStatus.textContent) roomStatus.textContent = roomText;
 }
@@ -76,7 +96,6 @@ document.querySelector("#create-room").addEventListener("submit", event => {
   event.preventDefault();
   const seconds = document.querySelector("#tolerance").valueAsNumber;
   server.value = server.value.trim();
-  showServer();
   void changeRoom("room-create", {
     server: server.value,
     toleranceMs: Math.round(seconds * 1000),

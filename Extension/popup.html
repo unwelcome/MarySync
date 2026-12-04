@@ -11,16 +11,17 @@
   <h1>MarySync</h1>
   <section aria-label="Комната совместного просмотра">
     <div id="room-forms">
-      <form id="create-room">
-        <div class="row server-row">
-          <span id="server-address"></span>
-          <button type="button" id="change-server" aria-expanded="false" aria-controls="server-editor">Сменить сервер</button>
-        </div>
+      <div class="row room-tabs" role="tablist" aria-label="Действие с комнатой">
+        <button type="button" role="tab" id="tab-create" aria-selected="false" aria-controls="create-room" tabindex="-1">Создать</button>
+        <button type="button" role="tab" id="tab-join" aria-selected="true" aria-controls="join-room">Присоединиться</button>
+      </div>
+      <form id="create-room" role="tabpanel" aria-labelledby="tab-create" hidden>
+        <button type="button" id="change-server" aria-expanded="false" aria-controls="server-editor">Сменить сервер</button>
         <label id="server-editor" hidden>Адрес сервера <input id="server" inputmode="url" spellcheck="false"></label>
         <label>Режим комнаты
           <select id="room-mode">
             <option value="host">Ведущий и зрители</option>
-            <option value="shared">Все равны</option>
+            <option value="shared">Совместно</option>
           </select>
         </label>
         <div class="row">
@@ -28,7 +29,7 @@
           <button type="submit">Создать комнату</button>
         </div>
       </form>
-      <form id="join-room">
+      <form id="join-room" role="tabpanel" aria-labelledby="tab-join">
         <label>Ссылка-приглашение <input id="invite" inputmode="url" spellcheck="false" required></label>
         <button type="submit">Войти</button>
       </form>

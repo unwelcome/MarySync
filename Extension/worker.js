@@ -95,11 +95,13 @@ async function read(tabId, player, accept = () => true, url = null, options = {}
         const media = await inject(adapter.mediaTarget, videoHubMedia, ["read", null]);
         if (media) {
           state.rate = media.rate;
-          state.buffering ||= media.buffering;
+          state.paused = media.paused;
+          state.buffering = media.buffering;
+          state.mediaTime = media.time;
+          state.mediaDuration = media.duration;
           // Prefer the frame's immediate sample only when it uses the title's timeline.
           if (Number.isFinite(media.time) && Math.abs(media.duration - state.duration) <= 1) {
             state.time = media.time;
-            state.paused = media.paused;
             state.sampledAt = media.sampledAt;
           }
         }
@@ -120,6 +122,15 @@ async function setPaused(tabId, player, url, current, paused, matches, checkActi
     matches(state) && state.ready && state.paused === paused, url, { checkActive, error, timeout });
   checkActive();
   pauseWrites.set(tabId, { player, paused, until: Date.now() + 2000 });
+  if (paused && current.adapter.mediaTarget && Number.isFinite(current.state.mediaTime)) {
+    try {
+      if (await inject(current.adapter.mediaTarget, videoHubMedia, [command, null])) {
+        return await verify(750);
+      }
+    } catch {
+      checkActive();
+    }
+  }
   try {
     await send(current.adapter, command);
     return await verify(current.adapter.mediaTarget ? 750 : 1800);
@@ -244,6 +255,7 @@ async function apply(tabId, currentUrl, snapshot, options = {}) {
   checkActive();
   latest = room?.() ?? latest;
   const wantedPaused = isPaused(latest.state);
+  const wasPlaying = !current.state.paused;
   const checkPlayback = () => {
     checkActive();
     const updated = room?.();
@@ -257,23 +269,42 @@ async function apply(tabId, currentUrl, snapshot, options = {}) {
     latest = room?.() ?? latest;
   }
   const actions = playbackActions(current.state, latest.state, latest.position,
-    options.toleranceMs, !room || latest.explicitSeek, Date.now());
+    options.toleranceMs, !room || latest.explicitSeek || (wantedPaused && (wasPlaying || latest.snapToPause)), Date.now());
   const { adapter, state } = current;
+  const seek = wantedPaused && latest.pauseSeekAttempted ? null : actions.seek;
   const seekIssuedAt = Date.now();
   if (actions.rate !== null) {
     checkPlayback();
     await send(adapter, "rate", actions.rate);
   }
-  if (actions.seek !== null) {
+  if (seek !== null) {
     checkPlayback();
-    await send(adapter, "seek", actions.seek);
+    if (wantedPaused) latest.markPauseSeek?.();
+    const nativeTime = seek + (state.mediaTime - state.time);
+    const nativeSeek = wantedPaused && adapter.mediaTarget && nativeTime >= 0 &&
+      nativeTime <= state.mediaDuration && await inject(adapter.mediaTarget, videoHubMedia, ["seek", nativeTime]);
+    if (!nativeSeek) {
+      if (wantedPaused && player === "videohub") {
+        // The iframe API may emit a play event as a side effect of seeking.
+        pauseWrites.set(tabId, { player, paused: false, until: Date.now() + 2000 });
+      }
+      await send(adapter, "seek", seek);
+    }
+    if (wantedPaused) {
+      await delay(250);
+      current = await read(tabId, player, sample => matches(sample) && sample.ready, url,
+        { checkActive: checkPlayback });
+      if (!current.state.paused) {
+        await setPaused(tabId, player, url, current, true, matches, checkPlayback);
+      }
+    }
   }
-  if (actions.seek !== null || actions.rate !== null) {
+  if (seek !== null || actions.rate !== null) {
     const confirmedSeek = sample => {
-      if (actions.seek === null) return true;
+      if (seek === null) return true;
       const advance = actions.paused ? 0 :
         (Date.now() - seekIssuedAt) / 1000 * (latest.state.rate ?? state.rate ?? 1);
-      return sample.time >= actions.seek - 0.25 && sample.time <= actions.seek + advance + 0.25;
+      return sample.time >= seek - 0.25 && sample.time <= seek + advance + 0.25;
     };
     await read(tabId, player, sample => matches(sample) && sample.ready &&
       sample.paused === actions.paused &&
@@ -282,7 +313,7 @@ async function apply(tabId, currentUrl, snapshot, options = {}) {
   }
   return {
     message: room ? "Состояние комнаты применено." : "Выбор и таймкод подтверждены.",
-    seekVersion: actions.seek === null ? null : latest.state.seekVersion,
+    seekVersion: seek === null ? null : latest.state.seekVersion,
   };
 }
 

@@ -1,3 +1,4 @@
+name: marysync
 services:
   marysync:
     build: .

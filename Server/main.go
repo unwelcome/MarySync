@@ -67,7 +67,7 @@ type request struct {
 	Type        string    `json:"type"`
 	Room        string    `json:"room"`
 	HostToken   string    `json:"hostToken"`
-	ToleranceMS *int      `json:"toleranceMs"`
+	ToleranceMS *int64    `json:"toleranceMs"`
 	ClientTime  int64     `json:"clientTime"`
 	State       *playback `json:"state"`
 }
@@ -77,7 +77,7 @@ type message struct {
 	Room        string    `json:"room,omitempty"`
 	Role        string    `json:"role,omitempty"`
 	HostToken   string    `json:"hostToken,omitempty"`
-	ToleranceMS *int      `json:"toleranceMs,omitempty"`
+	ToleranceMS *int64    `json:"toleranceMs,omitempty"`
 	State       *snapshot `json:"state,omitempty"`
 	ClientTime  int64     `json:"clientTime,omitempty"`
 	ServerTime  int64     `json:"serverTime,omitempty"`
@@ -101,7 +101,7 @@ func (c *client) send(m message) {
 type room struct {
 	id          string
 	token       string
-	toleranceMS int
+	toleranceMS int64
 	members     map[*client]struct{}
 	host        *client
 	state       *snapshot
@@ -163,7 +163,7 @@ func (h *hub) handle(c *client, req request) {
 		var r *room
 		var owner bool
 		if req.Type == "create" {
-			if req.ToleranceMS == nil || *req.ToleranceMS < 0 || *req.ToleranceMS > 30000 {
+			if req.ToleranceMS == nil || *req.ToleranceMS < 0 || *req.ToleranceMS > 1<<53-1 {
 				failure(c, "invalid_tolerance")
 				return
 			}

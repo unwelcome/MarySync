@@ -1,4 +1,5 @@
 import { kodik, site, videoHub } from "./adapters.js";
+import { roomController } from "./rooms.js";
 
 const pending = new Set();
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -69,17 +70,18 @@ async function read(tabId, player, accept = () => true, url = null) {
   }, "Плеер не подтвердил состояние. Проверьте выбранный вариант и загрузку страницы.");
 }
 
-async function setSelection(tabId, url, current, key, value) {
+async function setSelection(tabId, url, current, key, value, checkActive) {
   if (value === current.state.selection[key]) return current;
   if (value === null) throw new Error(`У сохранённого варианта отсутствует поле ${key}.`);
   const { adapter } = current;
+  checkActive();
   await send(adapter, key, value);
   return read(tabId, adapter.player, (state, next) =>
     state.selection[key] === value && (adapter.player !== "kodik" ||
       adapter.target.documentIds[0] !== next.target.documentIds[0]), url);
 }
 
-async function apply(tabId, currentUrl, snapshot) {
+async function apply(tabId, currentUrl, snapshot, options = {}) {
   const url = titleUrl(snapshot.url);
   const { player, selection, time, paused } = snapshot;
   if (!["kodik", "videohub"].includes(player) || !selection ||
@@ -89,7 +91,11 @@ async function apply(tabId, currentUrl, snapshot) {
       typeof paused !== "boolean") {
     throw new Error("Некорректный снимок состояния.");
   }
+  const checkActive = () => {
+    if (options.active && !options.active()) throw new Error("Подключение к комнате прервано.");
+  };
 
+  checkActive();
   if (url !== currentUrl) {
     await chrome.tabs.update(tabId, { url });
     await waitFor(async () => {
@@ -97,25 +103,77 @@ async function apply(tabId, currentUrl, snapshot) {
       return tab.status === "complete" && tab.url && titleUrl(tab.url) === url;
     }, "Страница сезона или тайтла не загрузилась.", 10000);
   }
+  checkActive();
   await locate(tabId, player, true);
   let current = await read(tabId, player, undefined, url);
   // Changing the season or episode can reset the translation in VideoHub.
   // Kodik builds its episode list around the current translation.
   const order = player === "kodik" ? ["season", "voice", "episode"] : ["season", "episode", "voice"];
-  for (const key of order) current = await setSelection(tabId, url, current, key, selection[key]);
+  for (const key of order) current = await setSelection(tabId, url, current, key, selection[key], checkActive);
   const matches = state => order.every(key => state.selection[key] === selection[key]) && !state.fallbackVoice;
   if (!matches(current.state)) throw new Error("Плеер выбрал другой сезон, серию или озвучку.");
 
-  if (time === null) return "Сезон, серия и озвучка подтверждены. В снимке нет таймкода.";
+  if (time === null) {
+    if (options.clock && current.state.ready && paused !== current.state.paused) {
+      checkActive();
+      await send(current.adapter, paused ? "pause" : "play");
+    }
+    return "Сезон, серия и озвучка подтверждены. В снимке нет таймкода.";
+  }
+  checkActive();
   if (!current.state.ready) await send(current.adapter, "play");
   current = await read(tabId, player, state => matches(state) && state.ready, url);
-  if (paused) await send(current.adapter, "pause");
-  await send(current.adapter, "seek", time);
-  if (!paused) await send(current.adapter, "play");
+  checkActive();
+  const expected = () => Math.min(options.clock ? options.clock() : time, current.state.duration);
+  const target = expected();
+  const seek = !options.clock || Math.abs(current.state.time - target) * 1000 > options.toleranceMs;
+  if (paused && !current.state.paused) await send(current.adapter, "pause");
+  if (seek) {
+    checkActive();
+    await send(current.adapter, "seek", target);
+  }
+  if (!paused && current.state.paused) {
+    checkActive();
+    await send(current.adapter, "play");
+  }
+  if (!seek && paused === current.state.paused) return "Плеер синхронизирован.";
   await read(tabId, player, state =>
-    matches(state) && state.ready && Math.abs(state.time - time) <= 1 && state.paused === paused, url);
-  return "Выбор и таймкод подтверждены.";
+    matches(state) && state.ready && state.paused === paused &&
+    (Boolean(options.clock) || !seek || Math.abs(state.time - expected()) <= 1), url);
+  return options.clock ? "Состояние комнаты применено." : "Выбор и таймкод подтверждены.";
 }
+
+function makeSnapshot(url, adapter, state) {
+  if (state.fallbackVoice) {
+    throw new Error(`Kodik выбрал другой перевод: ${state.fallbackVoice}. Выберите его явно.`);
+  }
+  return {
+    url,
+    player: adapter.player,
+    selection: state.selection,
+    time: state.ready ? state.time : null,
+    paused: state.paused,
+  };
+}
+
+const roomCommand = roomController({
+  async capture(tabId) {
+    if (pending.has(tabId)) throw new Error("Плеер выполняет другую команду.");
+    const url = titleUrl((await chrome.tabs.get(tabId)).url);
+    const { state, adapter } = await read(tabId, null, undefined, url);
+    return makeSnapshot(url, adapter, state);
+  },
+  async synchronize(tabId, state, toleranceMs, clock, active) {
+    if (pending.has(tabId)) throw new Error("Плеер выполняет другую команду.");
+    pending.add(tabId);
+    try {
+      const currentUrl = titleUrl((await chrome.tabs.get(tabId)).url);
+      return await apply(tabId, currentUrl, state, { toleranceMs, clock, active });
+    } finally {
+      pending.delete(tabId);
+    }
+  },
+});
 
 async function handle({ tabId, command, player, value }) {
   const tab = await chrome.tabs.get(tabId);
@@ -129,16 +187,7 @@ async function handle({ tabId, command, player, value }) {
   }
   const { adapter, state } = await read(tabId, null, undefined, url);
   if (command === "capture") {
-    if (state.fallbackVoice) {
-      throw new Error(`Kodik выбрал другой перевод: ${state.fallbackVoice}. Выберите его явно.`);
-    }
-    const snapshot = {
-      url,
-      player: adapter.player,
-      selection: state.selection,
-      time: state.ready ? state.time : null,
-      paused: state.paused,
-    };
+    const snapshot = makeSnapshot(url, adapter, state);
     await chrome.storage.session.set({ snapshot });
     return snapshot;
   }
@@ -152,6 +201,15 @@ async function handle({ tabId, command, player, value }) {
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.url !== chrome.runtime.getURL("popup.html")) return false;
+  if (["room-create", "room-join", "room-info", "room-leave"].includes(message.command)) {
+    (async () => {
+      if (message.command === "room-create" || message.command === "room-join") {
+        titleUrl((await chrome.tabs.get(message.tabId)).url);
+      }
+      return roomCommand(message);
+    })().then(result => reply({ result }), error => reply({ error: error.message }));
+    return true;
+  }
   if (pending.has(message.tabId)) {
     reply({ error: "Предыдущая команда ещё выполняется." });
     return false;

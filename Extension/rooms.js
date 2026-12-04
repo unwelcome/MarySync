@@ -3,7 +3,7 @@ const pollMs = 1500;
 const labels = {
   room_missing: "Комната закрыта или ссылка устарела.",
   invalid_host_token: "Сервер отклонил ключ ведущего.",
-  invalid_tolerance: "Укажите допустимое расхождение от 0 до 30 секунд.",
+  invalid_tolerance: "Укажите неотрицательное допустимое расхождение.",
   room_limit: "На сервере достигнут предел числа комнат.",
   room_full: "Комната заполнена.",
   invalid_state: "Сервер отклонил состояние плеера.",
@@ -45,26 +45,27 @@ export function roomController({ capture, synchronize }) {
       if (!active() || r.busy || r.status !== "connected") return;
       const state = r.state;
       const host = r.role === "host";
+      const socket = r.socket;
+      const live = () => active() && r.status === "connected" && r.socket === socket;
       r.busy = true;
       try {
         const tab = await chrome.tabs.get(tabId);
         if (tab.status !== "complete") return;
         if (host && !r.restore) {
           const sample = await capture(tabId);
-          if (active() && r.status === "connected" && !r.restore) {
-            r.socket.send(JSON.stringify({ type: "publish", state: sample }));
+          if (live() && !r.restore && socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: "publish", state: sample }));
           }
         } else if (state) {
-          const live = () => active() && r.status === "connected";
           await synchronize(tabId, state, r.toleranceMs, () => {
             const elapsed = Math.max(0, Date.now() + r.clock - state.recordedAt) / 1000;
             return state.time === null || state.paused ? state.time : state.time + elapsed;
           }, live);
           if (host && live()) r.restore = false;
         }
-        r.issue = null;
+        if (live()) r.issue = null;
       } catch (error) {
-        if (active()) r.issue = error.message;
+        if (live()) r.issue = error.message;
       } finally {
         r.busy = false;
       }
@@ -77,13 +78,15 @@ export function roomController({ capture, synchronize }) {
       const socket = new WebSocket(url);
       r.socket = socket;
       let heartbeat;
-      const send = data => socket.send(JSON.stringify(data));
+      const send = data => {
+        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(data));
+      };
       const ping = () => send({ type: "ping", clientTime: Date.now() });
       socket.addEventListener("open", () => {
         if (!active()) return;
+        ping();
         send(config.room ? { type: "join", room: config.room, hostToken: config.hostToken } :
           { type: "create", toleranceMs });
-        ping();
         heartbeat = setInterval(ping, 15_000);
       });
       socket.addEventListener("message", event => {
@@ -166,8 +169,8 @@ export function roomController({ capture, synchronize }) {
     if (r && r.status !== "failed") throw new Error("Сначала выйдите из текущей комнаты.");
     if (command === "room-create") {
       const url = serverURL(value.server);
-      if (!Number.isInteger(value.toleranceMs) || value.toleranceMs < 0 || value.toleranceMs > 30000) {
-        throw new Error("Укажите допустимое расхождение от 0 до 30 секунд.");
+      if (!Number.isSafeInteger(value.toleranceMs) || value.toleranceMs < 0) {
+        throw new Error("Укажите неотрицательное допустимое расхождение.");
       }
       start(tabId, { origin: url.origin }, value.toleranceMs);
     } else if (command === "room-join") {

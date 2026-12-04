@@ -1,10 +1,27 @@
 {
   "manifest_version": 3,
   "name": "MarySync — прототип плеера",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "minimum_chrome_version": "116",
   "permissions": ["scripting", "storage", "webNavigation"],
-  "host_permissions": ["https://borutobase.ru/*", "https://kodikplayer.com/*"],
+  "host_permissions": [
+    "https://borutobase.ru/*",
+    "https://kodikplayer.com/*",
+    "https://player.cdnvideohub.com/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["https://borutobase.ru/anime-seriali/*"],
+      "js": ["observe.js"],
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["https://kodikplayer.com/*", "https://player.cdnvideohub.com/s2/*/frame*"],
+      "js": ["observe.js"],
+      "all_frames": true,
+      "run_at": "document_start"
+    }
+  ],
   "background": { "service_worker": "worker.js", "type": "module" },
   "action": { "default_popup": "popup.html" }
 }

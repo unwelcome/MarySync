@@ -1,3 +1,5 @@
+import { positionAt } from "./playback.js";
+
 const roomKey = tabId => `room:${tabId}`;
 const pollMs = 1500;
 const sourceKey = state => state && JSON.stringify([
@@ -40,9 +42,27 @@ export function roomController({ capture, synchronize }) {
   });
 
   function start(tabId, config, toleranceMs) {
-    const r = { config, status: "connecting", retryMs: 1000, clock: 0 };
+    const r = {
+      config, status: "connecting", retryMs: 1000, clock: 0,
+      seekCount: 0, reportedSeek: 0, appliedSeek: 0,
+    };
     rooms.set(tabId, r);
     const active = () => rooms.get(tabId) === r;
+
+    function kick() {
+      if (r.busy) r.queued = true;
+      else void tick();
+    }
+
+    r.observe = event => {
+      if (r.status !== "connected" || (r.state && r.state.player !== event.player)) return;
+      if (r.role === "host" && !r.restore) {
+        if (event.seek) r.seekCount++;
+        kick();
+      } else if (r.role === "guest" && event.ready && !r.busy) {
+        kick();
+      }
+    };
 
     async function tick() {
       if (!active() || r.busy || r.status !== "connected") return;
@@ -57,22 +77,38 @@ export function roomController({ capture, synchronize }) {
         const tab = await chrome.tabs.get(tabId);
         if (tab.status !== "complete") return;
         if (host && !r.restore) {
+          const seekCount = r.seekCount;
           const sample = await capture(tabId);
           if (live() && !r.restore && socket.readyState === WebSocket.OPEN) {
-            socket.send(JSON.stringify({ type: "publish", state: sample }));
+            const seek = seekCount > r.reportedSeek && sample.state.time !== null;
+            socket.send(JSON.stringify({
+              type: "publish",
+              state: sample.state,
+              sampledAt: Number.isFinite(sample.sampledAt) ? Math.round(sample.sampledAt + r.clock) : 0,
+              seek,
+            }));
+            if (seek) r.reportedSeek = seekCount;
           }
         } else if (state) {
-          await synchronize(tabId, state, r.toleranceMs, () => {
-            const elapsed = Math.max(0, Date.now() + r.clock - state.recordedAt) / 1000;
-            return state.time === null || state.paused ? state.time : state.time + elapsed;
-          }, current);
-          if (host && current()) r.restore = false;
+          const result = await synchronize(tabId, state, r.toleranceMs, () => ({
+            state: r.state,
+            position: positionAt(r.state, Date.now() + r.clock),
+            explicitSeek: (r.state.seekVersion ?? 0) > r.appliedSeek,
+          }), current);
+          if (current()) {
+            if (result.seekVersion) r.appliedSeek = Math.max(r.appliedSeek, result.seekVersion);
+            if (host) r.restore = false;
+          }
         }
         if (live()) r.issue = null;
       } catch (error) {
         if (host ? live() : current()) r.issue = error.message;
       } finally {
         r.busy = false;
+        if (r.queued) {
+          r.queued = false;
+          queueMicrotask(kick);
+        }
       }
     }
 
@@ -111,11 +147,11 @@ export function roomController({ capture, synchronize }) {
           config.room = msg.room;
           config.hostToken = msg.hostToken;
           void chrome.storage.session.set({ [roomKey(tabId)]: config });
-          void tick();
+          kick();
         }
         if (msg.type === "state" && (!r.state || msg.state.version > r.state.version)) {
           r.state = msg.state;
-          if (r.role === "guest") void tick();
+          if (r.role === "guest") kick();
         }
         if (msg.type === "error") {
           r.issue = labels[msg.code] ?? "Сервер отклонил команду.";
@@ -168,6 +204,7 @@ export function roomController({ capture, synchronize }) {
       if (!r) return null;
       return {
         role: r.role, status: r.status, issue: r.issue, toleranceMs: r.toleranceMs,
+        buffering: Boolean(r.state?.buffering),
         invitation: r.config.room ? `${r.config.origin}/join#${r.config.room}` : null,
       };
     }
@@ -192,5 +229,10 @@ export function roomController({ capture, synchronize }) {
       if (r?.role === "host" && r.state) r.restore = true;
     });
   });
-  return command;
+  return {
+    command,
+    observe(tabId, event) {
+      void ready.then(() => rooms.get(tabId)?.observe(event));
+    },
+  };
 }

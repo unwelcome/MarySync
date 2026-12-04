@@ -34,6 +34,8 @@ type playback struct {
 	Selection selection `json:"selection"`
 	Time      *float64  `json:"time"`
 	Paused    *bool     `json:"paused"`
+	Rate      *float64  `json:"rate,omitempty"`
+	Buffering bool      `json:"buffering,omitempty"`
 }
 
 func (p *playback) valid() bool {
@@ -54,13 +56,28 @@ func (p *playback) valid() bool {
 			return false
 		}
 	}
-	return p.Time == nil || (*p.Time >= 0 && *p.Time <= 86400)
+	return (p.Time == nil || (*p.Time >= 0 && *p.Time <= 86400)) &&
+		(p.Rate == nil || (*p.Rate > 0 && *p.Rate <= 16))
+}
+
+func (p playback) sameSource(other playback) bool {
+	value := func(field *string) string {
+		if field == nil {
+			return ""
+		}
+		return *field
+	}
+	return p.URL == other.URL && p.Player == other.Player &&
+		value(p.Selection.Season) == value(other.Selection.Season) &&
+		value(p.Selection.Episode) == value(other.Selection.Episode) &&
+		value(p.Selection.Voice) == value(other.Selection.Voice)
 }
 
 type snapshot struct {
 	playback
-	Version    uint64 `json:"version"`
-	RecordedAt int64  `json:"recordedAt"`
+	Version     uint64 `json:"version"`
+	RecordedAt  int64  `json:"recordedAt"`
+	SeekVersion uint64 `json:"seekVersion,omitempty"`
 }
 
 type request struct {
@@ -69,6 +86,8 @@ type request struct {
 	HostToken   string    `json:"hostToken"`
 	ToleranceMS *int64    `json:"toleranceMs"`
 	ClientTime  int64     `json:"clientTime"`
+	SampledAt   int64     `json:"sampledAt"`
+	Seek        bool      `json:"seek"`
 	State       *playback `json:"state"`
 }
 
@@ -218,10 +237,24 @@ func (h *hub) handle(c *client, req request) {
 			return
 		}
 		version := uint64(1)
+		var seekVersion uint64
 		if r.state != nil {
 			version = r.state.Version + 1
+			if r.state.playback.sameSource(*req.State) {
+				seekVersion = r.state.SeekVersion
+			}
 		}
-		r.state = &snapshot{playback: *req.State, Version: version, RecordedAt: now.UnixMilli()}
+		if req.Seek && req.State.Time != nil {
+			seekVersion = version
+		}
+		recordedAt := now.UnixMilli()
+		if req.SampledAt >= now.Add(-5*time.Second).UnixMilli() && req.SampledAt <= recordedAt {
+			recordedAt = req.SampledAt
+			if r.state != nil && recordedAt < r.state.RecordedAt {
+				recordedAt = r.state.RecordedAt
+			}
+		}
+		r.state = &snapshot{playback: *req.State, Version: version, RecordedAt: recordedAt, SeekVersion: seekVersion}
 		for member := range r.members {
 			member.send(message{Type: "state", State: r.state})
 		}

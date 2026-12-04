@@ -71,11 +71,13 @@ func TestRoomMembershipAndRecovery(t *testing.T) {
 	if got := read(guest, "error"); got.Code != "host_required" {
 		t.Fatalf("guest published: %+v", got)
 	}
-	write(host, request{Type: "publish", State: state})
+	firstSample := time.Now().Add(-time.Second).UnixMilli()
+	write(host, request{Type: "publish", State: state, SampledAt: firstSample})
 	read(host, "state")
 	received := read(guest, "state").State
 	if received == nil || received.Version != 1 || received.Time == nil || *received.Time != position ||
-		received.Selection.Episode == nil || *received.Selection.Episode != episode || received.RecordedAt == 0 {
+		received.Selection.Episode == nil || *received.Selection.Episode != episode ||
+		received.RecordedAt != firstSample {
 		t.Fatalf("wrong state: %+v", received)
 	}
 
@@ -89,8 +91,24 @@ func TestRoomMembershipAndRecovery(t *testing.T) {
 		t.Fatalf("host did not recover: %+v", got)
 	}
 	position = 53
-	write(returningHost, request{Type: "publish", State: state})
-	if got := read(returningGuest, "state"); got.State == nil || got.State.Version != 2 || *got.State.Time != position {
+	rate := 1.5
+	state.Rate, state.Buffering = &rate, true
+	sampledAt := time.Now().Add(-400 * time.Millisecond).UnixMilli()
+	write(returningHost, request{Type: "publish", State: state, Seek: true, SampledAt: sampledAt})
+	if got := read(returningGuest, "state"); got.State == nil || got.State.Version != 2 ||
+		got.State.Time == nil || *got.State.Time != position || got.State.Rate == nil ||
+		*got.State.Rate != rate || !got.State.Buffering || got.State.SeekVersion != 2 ||
+		got.State.RecordedAt != sampledAt {
 		t.Fatalf("wrong recovered broadcast: %+v", got)
+	}
+	state.Buffering = false
+	write(returningHost, request{Type: "publish", State: state})
+	if got := read(returningGuest, "state"); got.State == nil || got.State.SeekVersion != 2 || got.State.Buffering {
+		t.Fatalf("next sample did not keep seek marker: %+v", got)
+	}
+	episode = "4"
+	write(returningHost, request{Type: "publish", State: state})
+	if got := read(returningGuest, "state"); got.State == nil || got.State.SeekVersion != 0 {
+		t.Fatalf("seek marker leaked into a different episode: %+v", got)
 	}
 }

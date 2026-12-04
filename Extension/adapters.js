@@ -14,6 +14,8 @@ export function site(player, activate) {
     frames: [...document.querySelectorAll("#player-alt iframe[src]")]
       .map(frame => frame.src)
       .filter(src => new URL(src).hostname === "kodikplayer.com"),
+    videoHubFrames: [...(document.querySelector("#player-online video-player")?.shadowRoot
+      ?.querySelectorAll("iframe[src]") ?? [])].map(frame => frame.src),
   };
 }
 
@@ -33,6 +35,8 @@ export async function videoHub(command, value) {
       duration: api.getDuration() || 0,
       time: api.getCurrentTime() || 0,
       paused: !api.isPlaying(),
+      buffering: state.isShowAdPlayer || ["buffering", "waiting", "stalled"].includes(state.state),
+      sampledAt: Date.now(),
       ready: Boolean(state.isIframePlayerInit && !state.isShowAdPlayer && api.getDuration() > 0),
     };
   }
@@ -76,7 +80,7 @@ export async function kodik(command, value) {
     episode: document.querySelector(".serial-series-box select"),
     voice: document.querySelector(".serial-translations-box select, .movie-translations-box select"),
   };
-  const video = document.querySelector(".player_box video, video");
+  const video = document.querySelector(".player_box video") ?? document.querySelector("video");
   const selectedEpisode = controls.episode?.selectedOptions[0];
   if (!controls.episode && !controls.voice && !video && window.translationId == null) return null;
 
@@ -99,6 +103,9 @@ export async function kodik(command, value) {
       duration: Number.isFinite(video?.duration) ? video.duration : 0,
       time: video?.currentTime ?? 0,
       paused: video?.paused ?? true,
+      rate: video?.playbackRate ?? null,
+      buffering: Boolean(video && !video.paused && (video.seeking || video.readyState < 3)),
+      sampledAt: Date.now(),
       ready: Boolean(video?.readyState >= 1 && Number.isFinite(video.duration) &&
         !document.querySelector(".is-ad-playing, .is-splash.is-ad")),
     };
@@ -142,5 +149,26 @@ export async function kodik(command, value) {
   }
   if (command === "pause") video.pause();
   if (command === "seek") video.currentTime = value;
+  if (command === "rate") {
+    if (window.player?.api?.setSpeed) window.player.api.setSpeed(value);
+    else video.playbackRate = value;
+  }
   return { ok: true };
+}
+
+export function videoHubMedia(command, value) {
+  const videos = [...document.querySelectorAll("video")].filter(
+    video => video.currentSrc && video.readyState > 0 && video.getClientRects().length > 0,
+  );
+  const video = videos.find(video => !video.paused) ?? videos[0];
+  if (!video) return null;
+  if (command === "rate") video.playbackRate = value;
+  return {
+    time: video.currentTime,
+    duration: video.duration,
+    paused: video.paused,
+    rate: video.playbackRate,
+    buffering: !video.paused && (video.seeking || video.readyState < 3),
+    sampledAt: Date.now(),
+  };
 }

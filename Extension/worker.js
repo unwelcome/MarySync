@@ -1,4 +1,5 @@
-import { kodik, site, videoHub } from "./adapters.js";
+import { kodik, site, videoHub, videoHubMedia } from "./adapters.js";
+import { playbackActions } from "./playback.js";
 import { roomController } from "./rooms.js";
 
 const pending = new Set();
@@ -26,11 +27,19 @@ async function locate(tabId, player, activate = false) {
   if (!page) throw new Error("На странице нет вкладки нужного плеера.");
   player ??= page.active;
   if (!player || page.active !== player) return null;
+  const frames = await chrome.webNavigation.getAllFrames({ tabId });
   if (player === "videohub") {
-    return { player, target: { tabId }, func: videoHub, world: "MAIN" };
+    const candidates = frames.filter(frame => frame.parentFrameId === 0 &&
+      frame.documentLifecycle === "active" &&
+      /^https:\/\/player\.cdnvideohub\.com\/s2\/[^/]+\/frame(?:[/?#]|$)/.test(frame.url));
+    const frame = candidates.find(item => page.videoHubFrames.includes(item.url)) ??
+      (candidates.length === 1 ? candidates[0] : null);
+    return {
+      player, target: { tabId }, func: videoHub, world: "MAIN",
+      mediaTarget: frame ? { tabId, documentIds: [frame.documentId] } : null,
+    };
   }
 
-  const frames = await chrome.webNavigation.getAllFrames({ tabId });
   const candidates = frames.filter(frame =>
     frame.parentFrameId === 0 && frame.documentLifecycle === "active" &&
     frame.url.startsWith("https://kodikplayer.com/"),
@@ -46,6 +55,12 @@ async function locate(tabId, player, activate = false) {
 }
 
 async function send(adapter, command, value = null) {
+  if (command === "rate" && adapter.player === "videohub") {
+    if (!adapter.mediaTarget || !(await inject(adapter.mediaTarget, videoHubMedia, [command, value]))) {
+      throw new Error("VideoHub пока не может применить выбранную скорость.");
+    }
+    return;
+  }
   const result = await inject(adapter.target, adapter.func, [command, value], adapter.world);
   if (result?.error) throw new Error(result.error);
   return result;
@@ -68,6 +83,19 @@ async function read(tabId, player, accept = () => true, url = null, options = {}
       if (url && titleUrl((await chrome.tabs.get(tabId)).url) !== url) return null;
       const adapter = await locate(tabId, player);
       const state = adapter && await send(adapter, "read");
+      if (state?.ready && adapter.mediaTarget) {
+        const media = await inject(adapter.mediaTarget, videoHubMedia, ["read", null]);
+        if (media) {
+          state.rate = media.rate;
+          state.buffering ||= media.buffering;
+          // Prefer the frame's immediate sample only when it uses the title's timeline.
+          if (Number.isFinite(media.time) && Math.abs(media.duration - state.duration) <= 1) {
+            state.time = media.time;
+            state.paused = media.paused;
+            state.sampledAt = media.sampledAt;
+          }
+        }
+      }
       if (state && accept(state, adapter)) return { state, adapter };
     } catch {
       // The title or iframe may be navigating while we poll.
@@ -128,11 +156,12 @@ async function applySource(tabId, url, player, selection, checkActive) {
 
 async function apply(tabId, currentUrl, snapshot, options = {}) {
   const url = titleUrl(snapshot.url);
-  const { player, selection, time, paused } = snapshot;
+  const { player, selection, time, paused, rate } = snapshot;
   if (!["kodik", "videohub"].includes(player) || !selection ||
       !selectionKeys.every(key =>
         selection[key] === null || (typeof selection[key] === "string" && selection[key].length > 0),
       ) || (time !== null && (!Number.isFinite(time) || time < 0)) ||
+      (rate != null && (!Number.isFinite(rate) || rate <= 0 || rate > 16)) ||
       typeof paused !== "boolean") {
     throw new Error("Некорректный снимок состояния.");
   }
@@ -161,34 +190,54 @@ async function apply(tabId, currentUrl, snapshot, options = {}) {
     throw new Error(`Плеер не подтвердил выбор: ${selectionLabels[mismatch]} «${selection[mismatch] ?? "отсутствует"}».`);
   }
 
-  if (time === null) {
-    if (options.clock && current.state.ready && paused !== current.state.paused) {
-      checkActive();
-      await send(current.adapter, paused ? "pause" : "play");
-    }
-    return "Сезон, серия и озвучка подтверждены. В снимке нет таймкода.";
+  const room = options.playback;
+  let latest = room?.() ?? { state: snapshot, position: time };
+  if (latest.position === null && (!room || !current.state.ready)) {
+    return { message: "Сезон, серия и озвучка подтверждены. В снимке нет таймкода." };
   }
   checkActive();
-  if (!current.state.ready) await send(current.adapter, "play");
-  current = await read(tabId, player, state => matches(state) && state.ready, url, { checkActive });
-  checkActive();
-  const expected = () => Math.min(options.clock ? options.clock() : time, current.state.duration);
-  const target = expected();
-  const seek = !options.clock || Math.abs(current.state.time - target) * 1000 > options.toleranceMs;
-  if (paused && !current.state.paused) await send(current.adapter, "pause");
-  if (seek) {
-    checkActive();
-    await send(current.adapter, "seek", target);
-  }
-  if (!paused && current.state.paused) {
-    checkActive();
+  if (!current.state.ready) {
     await send(current.adapter, "play");
+    current = await read(tabId, player, state => matches(state) && state.ready, url, {
+      checkActive,
+      error: "Видео ещё не готово. Если браузер блокирует автовоспроизведение, запустите его кнопкой плеера.",
+    });
   }
-  if (!seek && paused === current.state.paused) return "Плеер синхронизирован.";
-  await read(tabId, player, state =>
-    matches(state) && state.ready && state.paused === paused &&
-    (Boolean(options.clock) || !seek || Math.abs(state.time - expected()) <= 1), url, { checkActive });
-  return options.clock ? "Состояние комнаты применено." : "Выбор и таймкод подтверждены.";
+  checkActive();
+  latest = room?.() ?? latest;
+  const actions = playbackActions(current.state, latest.state, latest.position,
+    options.toleranceMs, !room || latest.explicitSeek, Date.now());
+  const { adapter, state } = current;
+  const seekIssuedAt = Date.now();
+  if (actions.paused && !state.paused) await send(adapter, "pause");
+  if (actions.rate !== null) {
+    checkActive();
+    await send(adapter, "rate", actions.rate);
+  }
+  if (actions.seek !== null) {
+    checkActive();
+    await send(adapter, "seek", actions.seek);
+  }
+  if (!actions.paused && state.paused) {
+    checkActive();
+    await send(adapter, "play");
+  }
+  if (actions.seek !== null || actions.paused !== state.paused || actions.rate !== null) {
+    const confirmedSeek = sample => {
+      if (actions.seek === null) return true;
+      const advance = actions.paused ? 0 :
+        (Date.now() - seekIssuedAt) / 1000 * (latest.state.rate ?? state.rate ?? 1);
+      return sample.time >= actions.seek - 0.25 && sample.time <= actions.seek + advance + 0.25;
+    };
+    await read(tabId, player, sample => matches(sample) && sample.ready &&
+      sample.paused === actions.paused &&
+      (actions.rate === null || (sample.rate != null && Math.abs(sample.rate - actions.rate) <= 0.0001)) &&
+      confirmedSeek(sample), url, { checkActive });
+  }
+  return {
+    message: room ? "Состояние комнаты применено." : "Выбор и таймкод подтверждены.",
+    seekVersion: actions.seek === null ? null : latest.state.seekVersion,
+  };
 }
 
 function makeSnapshot(url, adapter, state) {
@@ -201,22 +250,24 @@ function makeSnapshot(url, adapter, state) {
     selection: state.selection,
     time: state.ready ? state.time : null,
     paused: state.paused,
+    rate: state.rate ?? null,
+    buffering: Boolean(state.buffering),
   };
 }
 
-const roomCommand = roomController({
+const rooms = roomController({
   async capture(tabId) {
     if (pending.has(tabId)) throw new Error("Плеер выполняет другую команду.");
     const url = titleUrl((await chrome.tabs.get(tabId)).url);
     const { state, adapter } = await read(tabId, null, undefined, url);
-    return makeSnapshot(url, adapter, state);
+    return { state: makeSnapshot(url, adapter, state), sampledAt: state.sampledAt };
   },
-  async synchronize(tabId, state, toleranceMs, clock, active) {
+  async synchronize(tabId, state, toleranceMs, playback, active) {
     if (pending.has(tabId)) throw new Error("Плеер выполняет другую команду.");
     pending.add(tabId);
     try {
       const currentUrl = titleUrl((await chrome.tabs.get(tabId)).url);
-      return await apply(tabId, currentUrl, state, { toleranceMs, clock, active });
+      return await apply(tabId, currentUrl, state, { toleranceMs, playback, active });
     } finally {
       pending.delete(tabId);
     }
@@ -226,7 +277,7 @@ const roomCommand = roomController({
 async function handle({ tabId, command, player, value }) {
   const tab = await chrome.tabs.get(tabId);
   const url = titleUrl(tab.url);
-  if (command === "apply") return apply(tabId, url, value);
+  if (command === "apply") return (await apply(tabId, url, value)).message;
   if (command === "open") {
     if (!["kodik", "videohub"].includes(player)) throw new Error("Неизвестный плеер.");
     await locate(tabId, player, true);
@@ -244,17 +295,27 @@ async function handle({ tabId, command, player, value }) {
   }
   if (!["play", "pause", "seek"].includes(command)) throw new Error("Неизвестная команда.");
   await send(adapter, command, value);
+  setTimeout(() => rooms.observe(tabId, { player: adapter.player }), 0);
   return "Команда передана плееру.";
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (message.command === "player-event" && sender.tab?.id != null && sender.url) {
+    const url = new URL(sender.url);
+    const valid = sender.frameId === 0
+      ? url.origin === "https://borutobase.ru" && message.player === "videohub"
+      : (url.origin === "https://kodikplayer.com" && message.player === "kodik") ||
+        (url.origin === "https://player.cdnvideohub.com" && message.player === "videohub");
+    if (valid) rooms.observe(sender.tab.id, message);
+    return false;
+  }
   if (sender.url !== chrome.runtime.getURL("popup.html")) return false;
   if (["room-create", "room-join", "room-info", "room-leave"].includes(message.command)) {
     (async () => {
       if (message.command === "room-create" || message.command === "room-join") {
         titleUrl((await chrome.tabs.get(message.tabId)).url);
       }
-      return roomCommand(message);
+      return rooms.command(message);
     })().then(result => reply({ result }), error => reply({ error: error.message }));
     return true;
   }

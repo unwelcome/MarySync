@@ -37,7 +37,9 @@ async function refreshRoom() {
     connected: `${info.role === "host" ? "Ведущий" : "Участник"} · допуск ${info.toleranceMs / 1000} сек.`,
     failed: "Подключение не установлено.",
   }[info.status] + (info.issue ? ` ${info.issue}` : "") : "";
-  if (!copying && text !== roomStatus.textContent) roomStatus.textContent = text;
+  const roomText = info?.status === "connected" && info.buffering
+    ? `${text} Ведущий загружает видео.` : text;
+  if (!copying && roomText !== roomStatus.textContent) roomStatus.textContent = roomText;
 }
 
 async function changeRoom(command, value) {

@@ -1,6 +1,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import tailwindcss from "@tailwindcss/vite";
 import vue from "@vitejs/plugin-vue";
 import { zipSync, type Zippable } from "fflate";
 import { defineConfig } from "vite";
@@ -21,6 +22,7 @@ export default defineConfig({
   base: "./",
   plugins: [
     vue(),
+    tailwindcss(),
     {
       name: "marysync-extension-download",
       apply: "build",

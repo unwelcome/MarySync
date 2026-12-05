@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isPaused, isPauseWriteEcho, playbackActions, positionAt } from "../playback.js";
+import { isPaused, isPauseWriteEcho, playbackActions, positionAt } from "../src/sync/playback.ts";
 
 test("sync pause and seek echoes do not reuse an earlier player click", () => {
   const player = "yummy-alloha";

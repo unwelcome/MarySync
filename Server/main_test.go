@@ -175,6 +175,22 @@ func TestRoomMembershipAndRecovery(t *testing.T) {
 	if got := read(peer, "state").State; got.Version != resumed.Version || *got.Paused {
 		t.Fatalf("peer did not receive resume: %+v", got)
 	}
+
+	// A delayed duplicate from before the resume must not pause both players again.
+	write(peer, request{Type: "pause", Paused: &pause, Version: stopped.Version})
+	if got := read(peer, "pause-ack"); got.Version != stopped.Version || got.Paused == nil || !*got.Paused {
+		t.Fatalf("missing acknowledgment for stale pause: %+v", got)
+	}
+	write(peer, request{Type: "pause", Paused: &pause, Version: resumed.Version})
+	pausedAgain := read(peer, "state").State
+	read(sharedHost, "state")
+	if !*pausedAgain.Paused || pausedAgain.Version != resumed.Version+1 {
+		t.Fatalf("peer could not pause from the current revision: %+v", pausedAgain)
+	}
+	write(peer, request{Type: "pause", Paused: &resume, Version: pausedAgain.Version})
+	if got := read(sharedHost, "state").State; *got.Paused {
+		t.Fatalf("participant who paused could not resume: %+v", got)
+	}
 }
 
 func TestRoomRoster(t *testing.T) {
@@ -219,11 +235,13 @@ func TestRoomRoster(t *testing.T) {
 	}
 	write(host, request{Type: "create", ToleranceMS: &tolerance, Nickname: "МойНик", Roster: true})
 	joined := read(host, typeIs("joined"))
-	if len(joined.Participants) != 1 || joined.Participants[0].Role != "host" {
+	if len(joined.Participants) != 1 || joined.Participants[0].Role != "host" ||
+		joined.ParticipantID == 0 || joined.ParticipantID != joined.Participants[0].ID {
 		t.Fatalf("wrong initial roster: %+v", joined.Participants)
 	}
-	write(guest, request{Type: "join", Room: joined.Room, Nickname: "Guest9", Roster: true})
-	if got := read(guest, typeIs("joined")); len(got.Participants) != 2 || got.Participants[1].Nickname != "Guest9" {
+	write(guest, request{Type: "join", Room: joined.Room, Nickname: "МойНик", Roster: true})
+	if got := read(guest, typeIs("joined")); len(got.Participants) != 2 || got.Participants[1].Nickname != "МойНик" ||
+		got.ParticipantID != got.Participants[1].ID || got.ParticipantID == joined.ParticipantID {
 		t.Fatalf("missing guest: %+v", got.Participants)
 	}
 	timecode, paused := 896, false

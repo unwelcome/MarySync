@@ -31,7 +31,7 @@ test("interaction and playback listeners never touch the Chrome context", () => 
   const [interaction, play, pause] = frame.take();
   assert.equal(interaction.interaction, true);
   assert.equal(play.paused, false);
-  assert.equal(play.user, true);
+  assert.ok(play.interactionAt <= play.at);
   assert.equal(pause.paused, true);
   assert.equal(frame.take().length, 0);
 });

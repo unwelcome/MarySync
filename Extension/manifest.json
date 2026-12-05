@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MarySync — прототип плеера",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "minimum_chrome_version": "116",
   "permissions": ["scripting", "storage", "webNavigation"],
   "host_permissions": [

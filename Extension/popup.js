@@ -1,3 +1,5 @@
+import { defaultServer } from "./settings.js";
+
 const snapshot = document.querySelector("#snapshot");
 const status = document.querySelector("#status");
 const buttons = [...document.querySelectorAll("details button")];
@@ -25,7 +27,7 @@ const copyInvite = document.querySelector("#copy-invite");
 const nickname = document.querySelector("#nickname");
 const server = document.querySelector("#server");
 const theme = document.querySelector("#theme");
-const settingsStatus = document.querySelector("#settings-status");
+const resetServer = document.querySelector("#reset-server");
 const participants = document.querySelector("#participants");
 const participantList = document.querySelector("#participant-list");
 const participantsMessage = document.querySelector("#participants-message");
@@ -103,7 +105,7 @@ function renderParticipants(info) {
   const members = info.participants;
   participantsMessage.hidden = Array.isArray(members);
   participantsMessage.textContent = members ? "" : "Для списка участников обновите сервер MarySync.";
-  const key = JSON.stringify([info.mode, members]);
+  const key = JSON.stringify([info.mode, info.participantId, members]);
   if (key === rosterKey) return;
   rosterKey = key;
   const list = [...(members ?? [])];
@@ -114,7 +116,7 @@ function renderParticipants(info) {
     label.className = "participant-name";
     if (info.mode === "host" && member.role === "host") label.append(participantIcon("👑", "Ведущий"));
     const name = document.createElement("strong");
-    name.textContent = member.nickname;
+    name.textContent = member.id === info.participantId ? `${member.nickname} (Вы)` : member.nickname;
     label.append(name);
 
     const meta = document.createElement("div");
@@ -171,26 +173,31 @@ async function changeRoom(command, value) {
   }
 }
 
-document.querySelector("#settings").addEventListener("submit", async event => {
-  event.preventDefault();
-  settingsStatus.classList.remove("error");
-  try {
-    showProfile(await request("settings-save", { nickname: nickname.value, server: server.value }));
-    settingsStatus.textContent = "Настройки сохранены.";
-  } catch (error) {
-    settingsStatus.classList.add("error");
-    settingsStatus.textContent = error.message;
-  }
-});
+for (const field of [nickname, server, theme]) {
+  const errorLabel = document.getElementById(`${field.id}-error`);
+  let latest;
+  const save = () => {
+    const value = field.value;
+    if (field === theme) showTheme(value);
+    const pending = request("settings-save", { field: field.id, value });
+    latest = pending;
+    pending.then(saved => {
+      if (latest !== pending) return;
+      errorLabel.textContent = "";
+      field.removeAttribute("aria-invalid");
+      if (field === server && document.activeElement !== server) field.value = saved;
+    }, error => {
+      if (latest !== pending) return;
+      field.setAttribute("aria-invalid", "true");
+      errorLabel.textContent = error.message;
+    });
+  };
+  field.addEventListener(field === theme ? "change" : "input", save);
+}
 
-theme.addEventListener("change", () => {
-  const chosen = theme.value;
-  showTheme(chosen);
-  void request("settings-theme", chosen).catch(error => {
-    if (theme.value !== chosen) return;
-    settingsStatus.classList.add("error");
-    settingsStatus.textContent = error.message;
-  });
+resetServer.addEventListener("click", () => {
+  server.value = defaultServer;
+  server.dispatchEvent(new Event("input"));
 });
 
 document.querySelector("#create-room").addEventListener("submit", event => {
@@ -220,10 +227,10 @@ const pollRoom = () => refreshRoom().catch(error => { roomError.textContent = er
 void request("settings-get").then(value => {
   showProfile(value);
   showTheme(value.theme);
+  for (const field of [nickname, server, resetServer, theme]) field.disabled = false;
 }).catch(error => {
-  settingsStatus.classList.add("error");
-  settingsStatus.textContent = error.message;
-}).finally(() => { theme.disabled = false; });
+  document.querySelector("#nickname-error").textContent = error.message;
+});
 void pollRoom();
 setInterval(pollRoom, 500);
 

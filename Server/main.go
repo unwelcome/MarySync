@@ -137,17 +137,20 @@ type request struct {
 }
 
 type message struct {
-	Type         string        `json:"type"`
-	Room         string        `json:"room,omitempty"`
-	Role         string        `json:"role,omitempty"`
-	HostToken    string        `json:"hostToken,omitempty"`
-	ToleranceMS  *int64        `json:"toleranceMs,omitempty"`
-	Mode         string        `json:"mode,omitempty"`
-	State        *snapshot     `json:"state,omitempty"`
-	ClientTime   int64         `json:"clientTime,omitempty"`
-	ServerTime   int64         `json:"serverTime,omitempty"`
-	Code         string        `json:"code,omitempty"`
-	Participants []participant `json:"participants,omitempty"`
+	Type          string        `json:"type"`
+	Room          string        `json:"room,omitempty"`
+	Role          string        `json:"role,omitempty"`
+	HostToken     string        `json:"hostToken,omitempty"`
+	ToleranceMS   *int64        `json:"toleranceMs,omitempty"`
+	Mode          string        `json:"mode,omitempty"`
+	State         *snapshot     `json:"state,omitempty"`
+	ClientTime    int64         `json:"clientTime,omitempty"`
+	ServerTime    int64         `json:"serverTime,omitempty"`
+	Code          string        `json:"code,omitempty"`
+	ParticipantID uint64        `json:"participantId,omitempty"`
+	Version       uint64        `json:"version,omitempty"`
+	Paused        *bool         `json:"paused,omitempty"`
+	Participants  []participant `json:"participants,omitempty"`
 }
 
 type client struct {
@@ -361,6 +364,7 @@ func (h *hub) handle(c *client, req request) {
 		c.wantsRoster = req.Roster
 		r.rosterDirty = true
 		if c.wantsRoster {
+			ack.ParticipantID = c.profile.ID
 			ack.Participants = r.roster()
 			h.scheduleRoster(r)
 		}
@@ -442,7 +446,8 @@ func (h *hub) handle(c *client, req request) {
 			failure(c, "stale_playback")
 			return
 		}
-		if *r.state.Paused == *req.Paused {
+		if req.Version < r.state.PauseVersion || *r.state.Paused == *req.Paused {
+			c.send(message{Type: "pause-ack", Version: req.Version, Paused: req.Paused})
 			return
 		}
 		next := *r.state
@@ -455,6 +460,9 @@ func (h *hub) handle(c *client, req request) {
 			next.Time = &position
 		}
 		next.Paused, next.RecordedAt = req.Paused, now.UnixMilli()
+		if !*req.Paused {
+			next.Buffering = false
+		}
 		next.Version++
 		next.PauseVersion = next.Version
 		r.state = &next

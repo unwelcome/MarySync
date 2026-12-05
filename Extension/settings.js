@@ -1,4 +1,4 @@
-const defaultServer = "https://marysync.4aik.tech";
+export const defaultServer = "https://marysync.4aik.tech";
 
 export function serverURL(value, invalidMessage) {
   let url;
@@ -31,7 +31,7 @@ function randomNickname() {
 export function createSettingsStore() {
   const keys = ["nickname", "roomServer", "theme"];
   let current;
-  let themeWrites = Promise.resolve();
+  let writes = Promise.resolve();
   const ready = Promise.all([chrome.storage.local.get(keys), chrome.storage.session.get("lastServer")])
     .then(async ([saved, session]) => {
       current = {
@@ -49,24 +49,31 @@ export function createSettingsStore() {
       await ready;
       return current;
     },
-    async save(value) {
-      await ready;
-      if (!validNickname(value.nickname)) {
-        throw new Error("Ник должен содержать от 2 до 20 букв латиницы, кириллицы или цифр.");
-      }
-      const server = serverURL(value.server, "Укажите полный адрес сервера, например https://marysync.4aik.tech.").origin;
-      await chrome.storage.local.set({ nickname: value.nickname, roomServer: server });
-      current = { ...current, nickname: value.nickname, server };
-      return current;
-    },
-    setTheme(theme) {
-      if (!["light", "dark"].includes(theme)) return Promise.reject(new Error("Выберите тему расширения."));
-      const saved = themeWrites.then(async () => {
+    save(field, value) {
+      const saved = writes.then(async () => {
         await ready;
-        await chrome.storage.local.set({ theme });
-        current = { ...current, theme };
+        switch (field) {
+          case "nickname":
+            if (!validNickname(value)) {
+              throw new Error("Ник должен содержать от 2 до 20 букв латиницы, кириллицы или цифр.");
+            }
+            break;
+          case "server":
+            value = serverURL(value, `Укажите полный адрес сервера, например ${defaultServer}.`).origin;
+            break;
+          case "theme":
+            if (!["light", "dark"].includes(value)) throw new Error("Выберите тему расширения.");
+            break;
+          default:
+            throw new Error("Неизвестная настройка.");
+        }
+        if (current[field] !== value) {
+          await chrome.storage.local.set({ [field === "server" ? "roomServer" : field]: value });
+          current = { ...current, [field]: value };
+        }
+        return value;
       });
-      themeWrites = saved.catch(() => {});
+      writes = saved.catch(() => {});
       return saved;
     },
   };

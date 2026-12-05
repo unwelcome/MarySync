@@ -6,9 +6,9 @@
   --muted: #4c5870;
   --border: #bac4d4;
   --active: #e6eefb;
-  --active-border: #426baf;
   --error: #9d1c26;
-  background: var(--background);
+  --danger: #b42332;
+  --danger-hover: #961b29;
 }
 
 :root[data-theme="dark"] {
@@ -19,13 +19,16 @@
   --muted: #c1ccdc;
   --border: #526178;
   --active: #2b3c58;
-  --active-border: #88a6dd;
   --error: #ffa6ad;
 }
 
 body {
-  width: 340px;
-  margin: 16px;
+  box-sizing: border-box;
+  width: 372px;
+  margin: 0;
+  padding: 16px;
+  border-radius: 14px;
+  background: var(--background);
   color: var(--text);
   font: 14px/1.4 system-ui, sans-serif;
 }
@@ -33,12 +36,12 @@ body {
 h1 { margin: 0 0 12px; font-size: 19px; }
 .row { display: flex; align-items: end; gap: 8px; margin-bottom: 10px; }
 .row > * { flex: 1; min-width: 0; }
-.room-tabs > button { flex: 1 1 auto; white-space: nowrap; }
-.room-tabs [aria-selected="true"] { background: var(--active); border-color: var(--active-border); font-weight: 600; }
 [hidden] { display: none !important; }
-form > label { display: block; margin-bottom: 8px; }
-#room-status, #room-error, #settings-status { margin: 8px 0; }
-#room-error, .error { color: var(--error); }
+form > label, #settings > label { display: block; margin-bottom: 8px; }
+#room-status, #room-error { margin: 8px 0; }
+#room-error, .error, .settings-error { color: var(--error); }
+.settings-error { margin: 0 0 8px; font-size: 12px; }
+.settings-error:empty { display: none; }
 .field-hint { color: var(--muted); font-size: 12px; margin: -4px 0 8px; }
 details { border-top: 1px solid var(--border); padding-top: 8px; }
 summary { cursor: pointer; margin-bottom: 8px; }
@@ -51,6 +54,40 @@ button, input, textarea, select {
   font: inherit;
 }
 button, input, select { padding: 6px 8px; }
+.room-tabs {
+  align-items: stretch;
+  gap: 4px;
+  margin-bottom: 20px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface);
+}
+.room-tabs > button {
+  flex: 1 1 auto;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.room-tabs [aria-selected="true"] {
+  background: var(--active);
+  color: var(--text);
+  font-weight: 600;
+}
+.room-tabs > button:hover { color: var(--text); }
+.server-field { display: flex; gap: 6px; margin: -4px 0 8px; }
+.server-field input { min-width: 0; }
+#reset-server { display: grid; place-items: center; flex: 0 0 34px; padding: 0; cursor: pointer; }
+#reset-server:disabled { cursor: default; }
+#leave-room {
+  border-color: transparent;
+  background: var(--danger);
+  color: #fff;
+  cursor: pointer;
+}
+#leave-room:hover { background: var(--danger-hover); }
 input, textarea, select { width: 100%; }
 textarea { display: block; padding: 8px; margin-top: 4px; font: 12px/1.4 monospace; }
 #status { margin: 8px 0 0; }

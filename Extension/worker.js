@@ -1,5 +1,5 @@
 import { kodik, site, videoHub, videoHubMedia } from "./adapters.js";
-import { isPaused, playbackActions } from "./playback.js";
+import { isPaused, isPauseWriteEcho, playbackActions } from "./playback.js";
 import { roomController } from "./rooms.js";
 import { createSettingsStore } from "./settings.js";
 import { yummy } from "./yummy.js";
@@ -20,8 +20,10 @@ const sourceMatches = (state, selection) => !state.fallbackVoice &&
   selectionKeys.every(key => state.selection[key] === selection[key]);
 
 function markPauseWrite(tabId, player, paused) {
-  const at = Date.now();
-  pauseWrites.set(tabId, { player, paused, at, until: at + 2000 });
+  const at = performance.timeOrigin + performance.now();
+  const writes = (pauseWrites.get(tabId) ?? []).filter(write => write.until >= at - 1500);
+  writes.push({ player, paused, at, until: at + 2000 });
+  pauseWrites.set(tabId, writes);
 }
 
 async function drainPlayerEvents(tabId, joinedAt) {
@@ -49,16 +51,6 @@ async function drainPlayerEvents(tabId, joinedAt) {
   const freshSince = Math.max(joinedAt, Date.now() - 1500);
   return batch.flatMap(frame => (frame.result ?? []).map(event => ({ ...event, player: players.get(frame.documentId) })))
     .filter(event => event.player && event.at >= freshSince).sort((a, b) => a.at - b.at);
-}
-
-function filterPauseWrite(tabId, event) {
-  const written = pauseWrites.get(tabId);
-  if (written?.player !== event.player || typeof event.paused !== "boolean" || event.at < written.at) return event;
-  if (event.at <= written.until && !event.user && written.paused === event.paused) {
-    return { ...event, paused: undefined };
-  }
-  pauseWrites.delete(tabId);
-  return event;
 }
 
 function titleUrl(value) {
@@ -382,14 +374,12 @@ async function apply(tabId, currentUrl, snapshot, options = {}) {
   if (seek !== null) {
     checkPlayback();
     if (wantedPaused) latest.markPauseSeek?.();
+    // Some players briefly pause or play while applying a seek.
+    markPauseWrite(tabId, player);
     const nativeTime = seek + (state.mediaTime - state.time);
     const nativeSeek = wantedPaused && adapter.mediaTarget && nativeTime >= 0 &&
       nativeTime <= state.mediaDuration && await inject(adapter.mediaTarget, videoHubMedia, ["seek", nativeTime]);
     if (!nativeSeek) {
-      if (wantedPaused && (adapter.engine ?? player) === "videohub") {
-        // The iframe API may emit a play event as a side effect of seeking.
-        markPauseWrite(tabId, player, false);
-      }
       await send(adapter, "seek", seek);
     }
     if (wantedPaused) {
@@ -439,7 +429,8 @@ const rooms = roomController({
   preferences,
   async readEvents(tabId, joinedAt) {
     const events = await drainPlayerEvents(tabId, joinedAt);
-    return events.map(event => filterPauseWrite(tabId, event));
+    const writes = pauseWrites.get(tabId) ?? [];
+    return events.map(event => isPauseWriteEcho(event, writes) ? { ...event, paused: undefined } : event);
   },
   async samplePresence(tabId) {
     try {
@@ -503,9 +494,9 @@ async function handle({ tabId, command, player, value }) {
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.url !== chrome.runtime.getURL("popup.html")) return false;
-  if (message.command === "settings-get" || message.command === "settings-save" || message.command === "settings-theme") {
+  if (message.command === "settings-get" || message.command === "settings-save") {
     const operation = message.command === "settings-get" ? preferences.get() :
-      message.command === "settings-save" ? preferences.save(message.value) : preferences.setTheme(message.value);
+      preferences.save(message.value.field, message.value.value);
     operation.then(result => reply({ result }), error => reply({ error: error.message }));
     return true;
   }

@@ -32,19 +32,28 @@
         <label>Ссылка-приглашение <input id="invite" inputmode="url" spellcheck="false" required></label>
         <button type="submit">Войти</button>
       </form>
-      <form id="settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
-        <label>Ник <input id="nickname" autocomplete="off" spellcheck="false" aria-describedby="nickname-hint" required></label>
+      <div id="settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
+        <label>Ник <input id="nickname" autocomplete="off" spellcheck="false" aria-describedby="nickname-hint nickname-error" disabled></label>
         <p id="nickname-hint" class="field-hint">2–20 символов. Латиница, кириллица и цифры.</p>
-        <label>Адрес сервера <input id="server" inputmode="url" spellcheck="false" required></label>
+        <p id="nickname-error" class="settings-error" role="status"></p>
+        <label for="server">Адрес сервера</label>
+        <div class="server-field">
+          <input id="server" inputmode="url" spellcheck="false" aria-describedby="server-error" disabled>
+          <button type="button" id="reset-server" aria-label="Сбросить адрес сервера" title="Сбросить адрес сервера" disabled>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 11a9 9 0 1 1 2.6 6.4M3 5v6h6"></path>
+            </svg>
+          </button>
+        </div>
+        <p id="server-error" class="settings-error" role="status"></p>
         <label>Тема
           <select id="theme" disabled>
             <option value="light">Светлая</option>
             <option value="dark">Тёмная</option>
           </select>
         </label>
-        <button type="submit">Сохранить</button>
-        <p id="settings-status" role="status"></p>
-      </form>
+        <p id="theme-error" class="settings-error" role="status"></p>
+      </div>
     </div>
     <div id="room-summary">
       <div id="room-actions" class="row" hidden>

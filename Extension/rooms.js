@@ -64,10 +64,11 @@ export function roomController({ capture, synchronize, samplePresence, readEvent
       const source = sourceKey(r.state);
       let pauseChanged = false;
       const paused = event.ended && r.role === "host" ? true : event.paused;
-      const user = event.user || (event.at ?? Date.now()) - r.interactedAt < 700;
+      const user = event.interactionAt != null || (event.at ?? Date.now()) - r.interactedAt < 700;
       if (typeof paused === "boolean" && !r.restore && source) {
-        if (r.mode === "shared" && paused !== r.state.paused && (paused || !r.state.buffering)) {
-          r.pauseIntent = { paused, source, version: r.state.version, user };
+        if (r.mode === "shared" && (paused !== r.state.paused || r.pauseIntent || r.pausePending) &&
+            (user || event.ended || (!r.state.buffering && event.at >= r.pauseChangedAt))) {
+          r.pauseIntent = { paused, source, version: r.state.version };
           pauseChanged = true;
         } else if (r.mode === "host" && r.role === "guest" && (!r.syncing || user)) {
           if (r.personalPaused !== paused && (!paused || !isPaused(r.state))) {
@@ -109,19 +110,22 @@ export function roomController({ capture, synchronize, samplePresence, readEvent
           r.pauseIntent = null;
           if (current() && intent.source === source && socket.readyState === WebSocket.OPEN) {
             let sample = await capture(tabId);
-            if (!intent.user && sourceKey(sample.state) === source && sample.state.paused !== intent.paused && !r.pauseIntent) {
+            if (sourceKey(sample.state) === source && sample.state.paused !== intent.paused && !r.pauseIntent) {
               await new Promise(resolve => setTimeout(resolve, 125));
               if (!current() || r.pauseIntent) return;
               sample = await capture(tabId);
             }
             if (r.pauseIntent) return;
-            if (current() && sourceKey(sample.state) === source &&
-                (intent.user || sample.state.paused === intent.paused)) {
+            if (current() && (r.state.pauseVersion ?? 0) <= intent.version &&
+                sourceKey(sample.state) === source && sample.state.paused === intent.paused) {
+              r.pausePending = { ...intent, until: Date.now() + pollMs };
               socket.send(JSON.stringify({ type: "pause", paused: intent.paused, version: intent.version }));
               return;
             }
           }
         }
+        if (r.pausePending?.until > Date.now()) return;
+        r.pausePending = null;
         if (host && !r.restore) {
           const seekCount = r.seekCount;
           const sample = await capture(tabId);
@@ -244,12 +248,14 @@ export function roomController({ capture, synchronize, samplePresence, readEvent
           r.mode = msg.mode ?? "host";
           r.toleranceMs = msg.toleranceMs;
           r.state = msg.state;
+          r.pauseChangedAt = performance.timeOrigin + performance.now();
           r.restore = msg.role === "host" && Boolean(msg.state);
           r.status = "connected";
           const joinedAt = Date.now();
           r.pollEvents = () => pollEvents(joinedAt);
           eventTimer = setInterval(r.pollEvents, eventPollMs);
           r.participants = msg.participants ?? null;
+          r.participantId = msg.participantId ?? msg.participants?.at(-1)?.id;
           void setRoomIcon(tabId, true);
           if (r.participants) {
             presenceTimer = setInterval(() => void reportPresence(), presenceMs);
@@ -266,12 +272,21 @@ export function roomController({ capture, synchronize, samplePresence, readEvent
         if (msg.type === "roster" && Array.isArray(msg.participants)) r.participants = msg.participants;
         if (msg.type === "state" && (!r.state || msg.state.version > r.state.version)) {
           const pauseChanged = msg.state.pauseVersion !== r.state?.pauseVersion;
+          if (pauseChanged || sourceKey(r.state) !== sourceKey(msg.state)) {
+            r.pauseChangedAt = performance.timeOrigin + performance.now();
+            r.pausePending = null;
+          }
           r.state = msg.state;
           if (!isPaused(r.state)) {
             r.pauseSeek = null;
             r.snapToPause = false;
           }
           if (r.role === "guest" || (r.mode === "shared" && pauseChanged)) kick();
+        }
+        if (msg.type === "pause-ack" && r.pausePending &&
+            msg.version === r.pausePending.version && msg.paused === r.pausePending.paused) {
+          r.pausePending = null;
+          kick();
         }
         if (msg.type === "error") {
           r.issue = labels[msg.code] ?? "Сервер отклонил команду.";
@@ -290,6 +305,7 @@ export function roomController({ capture, synchronize, samplePresence, readEvent
         clearInterval(eventTimer);
         if (r.socket === socket) r.pollEvents = null;
         r.pauseIntent = null;
+        r.pausePending = null;
         if (!active() || r.status === "failed") return;
         if (!config.room && r.status === "connecting") {
           r.status = "failed";
@@ -333,6 +349,7 @@ export function roomController({ capture, synchronize, samplePresence, readEvent
         mode: r.mode, personalPaused: r.personalPaused,
         buffering: Boolean(r.state?.buffering),
         participants: r.participants,
+        participantId: r.participantId,
         invitation: r.config.room ? `${r.config.origin}/join#${r.config.room}` : null,
       };
     }

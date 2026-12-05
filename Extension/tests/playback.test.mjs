@@ -1,6 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isPaused, playbackActions, positionAt } from "../playback.js";
+import { isPaused, isPauseWriteEcho, playbackActions, positionAt } from "../playback.js";
+
+test("sync pause and seek echoes do not reuse an earlier player click", () => {
+  const player = "yummy-alloha";
+  const writes = [
+    { player, paused: true, at: 100, until: 2100 },
+    { player, at: 140, until: 2140 },
+  ];
+  assert.equal(isPauseWriteEcho({ player, paused: true, at: 180, interactionAt: 90 }, writes), true);
+  assert.equal(isPauseWriteEcho({ player, paused: false, at: 185, interactionAt: 90 }, writes), true);
+  assert.equal(isPauseWriteEcho({ player, paused: false, at: 190, interactionAt: 188 }, writes), false);
+  assert.equal(isPauseWriteEcho({ player, paused: true, at: 95, interactionAt: 90 }, writes), false);
+  assert.equal(isPauseWriteEcho({ player, paused: true, at: 2500 }, writes), false);
+  const resume = [{ player, paused: false, at: 100, until: 2100 }];
+  assert.equal(isPauseWriteEcho({ player, paused: true, at: 600, interactionAt: 90 }, resume), true);
+  assert.equal(isPauseWriteEcho({ player, paused: true, at: 600, interactionAt: 580 }, resume), false);
+});
 
 test("the position advances at the host's rate and freezes while buffering", () => {
   const state = { time: 20, recordedAt: 1000, rate: 1.5, paused: false };

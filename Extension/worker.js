@@ -1,6 +1,7 @@
 import { kodik, site, videoHub, videoHubMedia } from "./adapters.js";
 import { isPaused, playbackActions } from "./playback.js";
 import { roomController } from "./rooms.js";
+import { yummy } from "./yummy.js";
 
 const pending = new Set();
 const pauseWrites = new Map();
@@ -8,21 +9,29 @@ chrome.tabs.onRemoved.addListener(tabId => pauseWrites.delete(tabId));
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const selectionKeys = ["season", "episode", "voice"];
 const selectionLabels = { season: "сезон", episode: "серия", voice: "перевод" };
+const yummyOrigin = "https://old.yummyani.me";
+const yummyPlayers = {
+  "yummy-kodik": { origin: "https://kodikplayer.com", engine: "kodik", func: kodik, world: "MAIN" },
+  "yummy-cvh": { origin: "https://ru.yummyani.me", engine: "videohub", func: videoHub, world: "MAIN" },
+  "yummy-alloha": { origin: "https://alloha.yani.tv", engine: "native", func: videoHubMedia, world: "ISOLATED" },
+};
 const sourceMatches = (state, selection) => !state.fallbackVoice &&
   selectionKeys.every(key => state.selection[key] === selection[key]);
 
 function titleUrl(value) {
-  const message = "Откройте страницу аниме на BorutoBase и запустите расширение из этой вкладки.";
+  const message = "Откройте страницу аниме на BorutoBase или YummyAnime и запустите расширение из этой вкладки.";
   let url;
   try {
     url = new URL(value);
   } catch {
     throw new Error(message);
   }
-  if (url.origin !== "https://borutobase.ru" || !/^\/anime-seriali\/[^/]+\.html$/.test(url.pathname)) {
+  const boruto = url.origin === "https://borutobase.ru" && /^\/anime-seriali\/[^/]+\.html$/.test(url.pathname);
+  const yummyTitle = url.origin === yummyOrigin && /^\/catalog\/item\/[\w-]+\/?$/.test(url.pathname);
+  if (!boruto && !yummyTitle) {
     throw new Error(message);
   }
-  return url.origin + url.pathname;
+  return url.origin + url.pathname.replace(/\/$/, "");
 }
 
 async function inject(target, func, args, world = "ISOLATED") {
@@ -31,6 +40,27 @@ async function inject(target, func, args, world = "ISOLATED") {
 }
 
 async function locate(tabId, player, activate = false) {
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.url?.startsWith(yummyOrigin + "/")) {
+    const page = await inject({ tabId }, yummy, ["read", null], "MAIN");
+    if (page?.error) throw new Error(page.error);
+    if (!page || (player && player !== page.player)) return null;
+    const provider = yummyPlayers[page.player];
+    const frames = await chrome.webNavigation.getAllFrames({ tabId });
+    const candidates = frames.filter(frame => frame.parentFrameId === 0 &&
+      frame.documentLifecycle === "active" && frame.url.startsWith(provider.origin + "/"));
+    // The previously selected frame may still be alive while the new one loads.
+    const frame = candidates.find(frame => frame.url === page.frame);
+    const media = frame && provider.engine === "videohub" ? frames.find(item =>
+      item.parentFrameId === frame.frameId && item.documentLifecycle === "active" &&
+      /^https:\/\/player\.cdnvideohub\.com\/s2\/[^/]+\/frame(?:[/?#]|$)/.test(item.url)) : null;
+    return {
+      ...provider, player: page.player, selection: page.selection,
+      frameOpen: Boolean(page.frame), oldDesign: page.oldDesign,
+      target: frame ? { tabId, documentIds: [frame.documentId] } : null,
+      mediaTarget: media ? { tabId, documentIds: [media.documentId] } : null,
+    };
+  }
   const page = await inject({ tabId }, site, [player, activate]);
   if (!page) throw new Error("На странице нет вкладки нужного плеера.");
   player ??= page.active;
@@ -63,14 +93,22 @@ async function locate(tabId, player, activate = false) {
 }
 
 async function send(adapter, command, value = null) {
-  if (command === "rate" && adapter.player === "videohub") {
+  const engine = adapter.engine ?? adapter.player;
+  if (command === "rate" && engine === "videohub") {
     if (!adapter.mediaTarget || !(await inject(adapter.mediaTarget, videoHubMedia, [command, value]))) {
       throw new Error("VideoHub пока не может применить выбранную скорость.");
     }
     return;
   }
-  const result = await inject(adapter.target, adapter.func, [command, value], adapter.world);
+  const result = adapter.target && await inject(adapter.target, adapter.func, [command, value], adapter.world);
   if (result?.error) throw new Error(result.error);
+  if (adapter.selection && command === "read") {
+    return {
+      time: 0, duration: 0, paused: true, ready: false,
+      ...result, fallbackVoice: null, selection: adapter.selection,
+    };
+  }
+  if (adapter.selection && !result) throw new Error("Запустите видео в плеере YummyAnime и повторите действие.");
   return result;
 }
 
@@ -162,6 +200,25 @@ async function setSelection(tabId, url, current, key, value, checkActive) {
 }
 
 async function applySource(tabId, url, player, selection, checkActive) {
+  if (Object.hasOwn(yummyPlayers, player)) {
+    if (selection.season !== null) throw new Error("На YummyAnime сезоны выбираются переходом на страницу тайтла.");
+    // Layout, player/translation and episode can change in separate renders.
+    for (let step = 0; step <= 3; step++) {
+      const current = await read(tabId, null, undefined, url, { checkActive });
+      if (current.adapter.player === player && current.adapter.frameOpen && sourceMatches(current.state, selection)) return current;
+      if (step === 3) break;
+      checkActive();
+      const result = await inject({ tabId }, yummy, ["source", { player, selection }], "MAIN");
+      if (result?.error) throw new Error(result.error);
+      if (!result?.changed) break;
+      await read(tabId, null, (state, adapter) =>
+        adapter.player !== current.adapter.player || adapter.oldDesign !== current.adapter.oldDesign ||
+        adapter.frameOpen !== current.adapter.frameOpen ||
+        !sourceMatches(state, current.state.selection),
+      url, { checkActive });
+    }
+    throw new Error("YummyAnime не подтвердил нужную серию и озвучку.");
+  }
   let current = await read(tabId, player, undefined, url, { checkActive });
   if (sourceMatches(current.state, selection)) return current;
   if (player === "videohub") {
@@ -199,7 +256,9 @@ async function applySource(tabId, url, player, selection, checkActive) {
 async function apply(tabId, currentUrl, snapshot, options = {}) {
   const url = titleUrl(snapshot.url);
   const { player, selection, time, paused, rate } = snapshot;
-  if (!["kodik", "videohub"].includes(player) || !selection ||
+  const supported = url.startsWith(yummyOrigin + "/") ? Object.hasOwn(yummyPlayers, player) :
+    ["kodik", "videohub"].includes(player);
+  if (!supported || !selection ||
       !selectionKeys.every(key =>
         selection[key] === null || (typeof selection[key] === "string" && selection[key].length > 0),
       ) || (time !== null && (!Number.isFinite(time) || time < 0)) ||
@@ -221,7 +280,7 @@ async function apply(tabId, currentUrl, snapshot, options = {}) {
     }, "Страница сезона или тайтла не загрузилась.", 10000);
   }
   checkActive();
-  await locate(tabId, player, true);
+  if (!Object.hasOwn(yummyPlayers, player)) await locate(tabId, player, true);
   let current = await applySource(tabId, url, player, selection, checkActive);
   const matches = state => sourceMatches(state, selection);
   if (current.state.fallbackVoice) {
@@ -284,7 +343,7 @@ async function apply(tabId, currentUrl, snapshot, options = {}) {
     const nativeSeek = wantedPaused && adapter.mediaTarget && nativeTime >= 0 &&
       nativeTime <= state.mediaDuration && await inject(adapter.mediaTarget, videoHubMedia, ["seek", nativeTime]);
     if (!nativeSeek) {
-      if (wantedPaused && player === "videohub") {
+      if (wantedPaused && (adapter.engine ?? player) === "videohub") {
         // The iframe API may emit a play event as a side effect of seeking.
         pauseWrites.set(tabId, { player, paused: false, until: Date.now() + 2000 });
       }
@@ -356,6 +415,7 @@ async function handle({ tabId, command, player, value }) {
   const url = titleUrl(tab.url);
   if (command === "apply") return (await apply(tabId, url, value)).message;
   if (command === "open") {
+    if (url.startsWith(yummyOrigin + "/")) throw new Error("Выберите плеер штатным списком на YummyAnime.");
     if (!["kodik", "videohub"].includes(player)) throw new Error("Неизвестный плеер.");
     await locate(tabId, player, true);
     await read(tabId, player, undefined, url);
@@ -382,11 +442,17 @@ async function handle({ tabId, command, player, value }) {
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (message.command === "player-event" && sender.tab?.id != null && sender.url) {
     const url = new URL(sender.url);
-    const valid = sender.frameId === 0
-      ? url.origin === "https://borutobase.ru" && message.player === "videohub"
-      : (url.origin === "https://kodikplayer.com" && message.player === "kodik") ||
-        (url.origin === "https://player.cdnvideohub.com" && message.player === "videohub");
+    const tabOnYummy = sender.tab.url?.startsWith(yummyOrigin + "/");
+    const provider = sender.frameId === 0 && url.origin === "https://borutobase.ru" ? "videohub" :
+      sender.frameId !== 0 && ({
+        "https://kodikplayer.com": tabOnYummy ? "yummy-kodik" : "kodik",
+        "https://player.cdnvideohub.com": tabOnYummy ? "yummy-cvh" : "videohub",
+        "https://ru.yummyani.me": tabOnYummy && "yummy-cvh",
+        "https://alloha.yani.tv": tabOnYummy && "yummy-alloha",
+      })[url.origin];
+    const valid = Boolean(provider);
     if (valid) {
+      message = { ...message, player: provider };
       const written = pauseWrites.get(sender.tab.id);
       if (written?.player === message.player && typeof message.paused === "boolean") {
         if (Date.now() <= written.until && !message.user && written.paused === message.paused) {

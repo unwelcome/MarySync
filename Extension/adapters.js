@@ -82,7 +82,7 @@ export async function kodik(command, value) {
   };
   const video = document.querySelector(".player_box video") ?? document.querySelector("video");
   const selectedEpisode = controls.episode?.selectedOptions[0];
-  if (!controls.episode && !controls.voice && !video && window.translationId == null) return null;
+  if (command === "read" && !controls.episode && !controls.voice && !video && window.translationId == null) return null;
 
   const optionFor = (control, id) => control && [...control.options].find(
     option => option.value === id && !option.disabled,
@@ -157,8 +157,10 @@ export async function kodik(command, value) {
 }
 
 export async function videoHubMedia(command, value) {
-  const videos = [...document.querySelectorAll("video")].filter(
-    video => video.currentSrc && video.readyState > 0 && video.getClientRects().length > 0,
+  const alloha = location.hostname === "alloha.yani.tv";
+  const selector = alloha ? "video#player" : "video";
+  const videos = [...document.querySelectorAll(selector)].filter(
+    video => video.currentSrc && video.readyState > 0 && (alloha || video.getClientRects().length > 0),
   );
   const video = videos.find(video => !video.paused) ?? videos[0];
   if (!video) return null;
@@ -173,5 +175,6 @@ export async function videoHubMedia(command, value) {
     rate: video.playbackRate,
     buffering: !video.paused && (video.seeking || video.readyState < 3),
     sampledAt: Date.now(),
+    ready: Number.isFinite(video.duration) && video.duration > 0,
   };
 }

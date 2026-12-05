@@ -15,6 +15,9 @@ changeServer.addEventListener("click", () => {
 });
 
 const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+if (tab.url?.startsWith("https://old.yummyani.me/")) {
+  document.querySelector('[data-command="open"]').parentElement.hidden = true;
+}
 
 async function request(command, value = null, player = null) {
   const { result, error } = await chrome.runtime.sendMessage({ tabId: tab.id, command, player, value });

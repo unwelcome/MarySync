@@ -9,6 +9,30 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+func TestPlaybackSupportedSites(t *testing.T) {
+	paused, episode, voice := true, "2", "Субтитры"
+	for _, tt := range []struct {
+		name, url, player string
+		valid             bool
+	}{
+		{"BorutoBase", "https://borutobase.ru/anime-seriali/5-one-piece-vse-serii.html", "kodik", true},
+		{"YummyAnime Kodik", "https://old.yummyani.me/catalog/item/van-pis-tv", "yummy-kodik", true},
+		{"YummyAnime CVH", "https://old.yummyani.me/catalog/item/van-pis-tv", "yummy-cvh", true},
+		{"YummyAnime Alloha", "https://old.yummyani.me/catalog/item/van-pis-tv", "yummy-alloha", true},
+		{"YummyAnime wrong path", "https://old.yummyani.me/catalog/item/van-pis-tv.", "yummy-kodik", false},
+		{"YummyAnime wrong player", "https://old.yummyani.me/catalog/item/van-pis-tv", "kodik", false},
+		{"YummyAnime wrong origin", "https://example.com/catalog/item/van-pis-tv", "yummy-kodik", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := playback{URL: tt.url, Player: tt.player, Paused: &paused,
+				Selection: selection{Episode: &episode, Voice: &voice}}
+			if got := p.valid(); got != tt.valid {
+				t.Fatalf("valid() = %v, want %v", got, tt.valid)
+			}
+		})
+	}
+}
+
 func TestRoomMembershipAndRecovery(t *testing.T) {
 	server := httptest.NewServer(routes())
 	t.Cleanup(server.Close)

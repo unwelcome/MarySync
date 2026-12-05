@@ -41,16 +41,34 @@ type playback struct {
 }
 
 func (p *playback) valid() bool {
-	if p == nil || p.Paused == nil || (p.Player != "kodik" && p.Player != "videohub") {
+	if p == nil || p.Paused == nil {
 		return false
 	}
 	u, err := url.Parse(p.URL)
-	if err != nil || u.Scheme != "https" || u.Host != "borutobase.ru" || u.User != nil ||
+	if err != nil || u.Scheme != "https" || u.User != nil ||
 		u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || len(p.URL) > 1024 {
 		return false
 	}
-	name, ok := strings.CutPrefix(u.Path, "/anime-seriali/")
-	if !ok || !strings.HasSuffix(name, ".html") || strings.Contains(name, "/") {
+	switch u.Host {
+	case "borutobase.ru":
+		name, ok := strings.CutPrefix(u.Path, "/anime-seriali/")
+		if !ok || !strings.HasSuffix(name, ".html") || strings.Contains(name, "/") ||
+			(p.Player != "kodik" && p.Player != "videohub") {
+			return false
+		}
+	case "old.yummyani.me":
+		name, ok := strings.CutPrefix(u.Path, "/catalog/item/")
+		if !ok || name == "" || strings.ContainsFunc(name, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_')
+		}) || p.Selection.Season != nil || p.Selection.Episode == nil || p.Selection.Voice == nil {
+			return false
+		}
+		switch p.Player {
+		case "yummy-kodik", "yummy-cvh", "yummy-alloha":
+		default:
+			return false
+		}
+	default:
 		return false
 	}
 	for _, field := range []*string{p.Selection.Season, p.Selection.Episode, p.Selection.Voice} {
@@ -377,7 +395,7 @@ func routes() http.Handler {
 	mux.HandleFunc("GET /join", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		_, _ = w.Write([]byte(`<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Комната MarySync</title><h1>Комната MarySync</h1><p>Скопируйте адрес этой страницы целиком. Откройте страницу аниме на BorutoBase, вставьте адрес в поле «Ссылка-приглашение» расширения MarySync и нажмите «Войти».</p>`))
+		_, _ = w.Write([]byte(`<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Комната MarySync</title><h1>Комната MarySync</h1><p>Скопируйте адрес этой страницы целиком. Откройте страницу аниме на BorutoBase или YummyAnime, вставьте адрес в поле «Ссылка-приглашение» расширения MarySync и нажмите «Войти».</p>`))
 	})
 	return mux
 }

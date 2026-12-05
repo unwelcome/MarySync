@@ -1,5 +1,5 @@
 (() => {
-  const site = location.hostname === "borutobase.ru";
+  const site = ["borutobase.ru", "ru.yummyani.me"].includes(location.hostname);
   const player = location.hostname === "kodikplayer.com" ? "kodik" : "videohub";
   let interactedAt = -Infinity;
   for (const type of ["pointerdown", "keydown"]) {

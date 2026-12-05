@@ -14,10 +14,9 @@
       <div class="row room-tabs" role="tablist" aria-label="Действие с комнатой">
         <button type="button" role="tab" id="tab-create" aria-selected="false" aria-controls="create-room" tabindex="-1">Создать</button>
         <button type="button" role="tab" id="tab-join" aria-selected="true" aria-controls="join-room">Присоединиться</button>
+        <button type="button" role="tab" id="tab-settings" aria-selected="false" aria-controls="settings" tabindex="-1">Настройки</button>
       </div>
       <form id="create-room" role="tabpanel" aria-labelledby="tab-create" hidden>
-        <button type="button" id="change-server" aria-expanded="false" aria-controls="server-editor">Сменить сервер</button>
-        <label id="server-editor" hidden>Адрес сервера <input id="server" inputmode="url" spellcheck="false"></label>
         <label>Режим комнаты
           <select id="room-mode">
             <option value="host">Ведущий и зрители</option>
@@ -33,13 +32,33 @@
         <label>Ссылка-приглашение <input id="invite" inputmode="url" spellcheck="false" required></label>
         <button type="submit">Войти</button>
       </form>
+      <form id="settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
+        <label>Ник <input id="nickname" autocomplete="off" spellcheck="false" aria-describedby="nickname-hint" required></label>
+        <p id="nickname-hint" class="field-hint">2–20 символов. Латиница, кириллица и цифры.</p>
+        <label>Адрес сервера <input id="server" inputmode="url" spellcheck="false" required></label>
+        <label>Тема
+          <select id="theme" disabled>
+            <option value="light">Светлая</option>
+            <option value="dark">Тёмная</option>
+          </select>
+        </label>
+        <button type="submit">Сохранить</button>
+        <p id="settings-status" role="status"></p>
+      </form>
     </div>
-    <div id="room-actions" class="row" hidden>
-      <button id="copy-invite" type="button">Скопировать ссылку</button>
-      <button id="leave-room" type="button">Выйти</button>
+    <div id="room-summary">
+      <div id="room-actions" class="row" hidden>
+        <button id="copy-invite" type="button">Скопировать ссылку</button>
+        <button id="leave-room" type="button">Выйти</button>
+      </div>
+      <p id="room-status" role="status"></p>
+      <p id="room-error" role="alert"></p>
+      <section id="participants" aria-labelledby="participants-heading" hidden>
+        <h2 id="participants-heading">Участники</h2>
+        <ul id="participant-list"></ul>
+        <p id="participants-message" class="field-hint" hidden></p>
+      </section>
     </div>
-    <p id="room-status" role="status"></p>
-    <p id="room-error" role="alert"></p>
   </section>
   <details>
   <summary>Управление плеером</summary>

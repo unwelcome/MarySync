@@ -1,12 +1,21 @@
 (() => {
   const site = ["borutobase.ru", "ru.yummyani.me"].includes(location.hostname);
-  const player = location.hostname === "kodikplayer.com" ? "kodik" : "videohub";
+  const queue = [];
+  globalThis.marySyncPlayerEvents = queue;
   let interactedAt = -Infinity;
+
+  function report(details) {
+    // DOM listeners can outlive an extension reload. They only write to a
+    // bounded local queue, without touching the old Chrome extension context.
+    if (queue.length === 32) queue.shift();
+    queue.push({ ...details, at: Date.now() });
+  }
+
   for (const type of ["pointerdown", "keydown"]) {
     document.addEventListener(type, event => {
       if (!event.isTrusted || (site && event.target.localName !== "video-player")) return;
       interactedAt = performance.now();
-      void chrome.runtime.sendMessage({ command: "player-event", player, interaction: true }).catch(() => {});
+      report({ interaction: true });
     }, true);
   }
   function observe(event) {
@@ -15,15 +24,13 @@
     const user = performance.now() - interactedAt < 700;
     const paused = ["pause", "paused"].includes(state) && !event.target.ended ? true :
         ["play", "playing", "playStart"].includes(state) && (site || state === "play") ? false : undefined;
-    void chrome.runtime.sendMessage({
-      command: "player-event",
-      player,
+    report({
       seek: event.type === "seeked",
       user,
       paused,
       ended: event.type === "ended" || event.type === "playComplete",
       ready: ["canplay", "playing", "playStart", "adEnd"].includes(event.type),
-    }).catch(() => {});
+    });
   }
 
   const events = site

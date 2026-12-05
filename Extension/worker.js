@@ -1,6 +1,7 @@
 import { kodik, site, videoHub, videoHubMedia } from "./adapters.js";
 import { isPaused, playbackActions } from "./playback.js";
 import { roomController } from "./rooms.js";
+import { createSettingsStore } from "./settings.js";
 import { yummy } from "./yummy.js";
 
 const pending = new Set();
@@ -17,6 +18,48 @@ const yummyPlayers = {
 };
 const sourceMatches = (state, selection) => !state.fallbackVoice &&
   selectionKeys.every(key => state.selection[key] === selection[key]);
+
+function markPauseWrite(tabId, player, paused) {
+  const at = Date.now();
+  pauseWrites.set(tabId, { player, paused, at, until: at + 2000 });
+}
+
+async function drainPlayerEvents(tabId, joinedAt) {
+  const frames = await chrome.webNavigation.getAllFrames({ tabId });
+  const page = frames.find(frame => frame.frameId === 0)?.url;
+  const tabOnYummy = page?.startsWith(yummyOrigin + "/catalog/item/");
+  if (!tabOnYummy && !page?.startsWith("https://borutobase.ru/anime-seriali/")) return [];
+  const players = new Map();
+  for (const frame of frames) {
+    if (frame.documentLifecycle !== "active" || !frame.url) continue;
+    const origin = new URL(frame.url).origin;
+    const player = frame.frameId === 0 && !tabOnYummy ? "videohub" : frame.frameId !== 0 && ({
+      "https://kodikplayer.com": tabOnYummy ? "yummy-kodik" : "kodik",
+      "https://player.cdnvideohub.com": tabOnYummy ? "yummy-cvh" : "videohub",
+      "https://ru.yummyani.me": tabOnYummy && "yummy-cvh",
+      "https://alloha.yani.tv": tabOnYummy && "yummy-alloha",
+    })[origin];
+    if (player) players.set(frame.documentId, player);
+  }
+  if (!players.size) return [];
+  const batch = await chrome.scripting.executeScript({
+    target: { tabId, documentIds: [...players.keys()] },
+    func: () => globalThis.marySyncPlayerEvents?.splice(0) ?? [],
+  });
+  const freshSince = Math.max(joinedAt, Date.now() - 1500);
+  return batch.flatMap(frame => (frame.result ?? []).map(event => ({ ...event, player: players.get(frame.documentId) })))
+    .filter(event => event.player && event.at >= freshSince).sort((a, b) => a.at - b.at);
+}
+
+function filterPauseWrite(tabId, event) {
+  const written = pauseWrites.get(tabId);
+  if (written?.player !== event.player || typeof event.paused !== "boolean" || event.at < written.at) return event;
+  if (event.at <= written.until && !event.user && written.paused === event.paused) {
+    return { ...event, paused: undefined };
+  }
+  pauseWrites.delete(tabId);
+  return event;
+}
 
 function titleUrl(value) {
   const message = "Откройте страницу аниме на BorutoBase или YummyAnime и запустите расширение из этой вкладки.";
@@ -159,7 +202,7 @@ async function setPaused(tabId, player, url, current, paused, matches, checkActi
   const verify = timeout => read(tabId, player, state =>
     matches(state) && state.ready && state.paused === paused, url, { checkActive, error, timeout });
   checkActive();
-  pauseWrites.set(tabId, { player, paused, until: Date.now() + 2000 });
+  markPauseWrite(tabId, player, paused);
   if (paused && current.adapter.mediaTarget && Number.isFinite(current.state.mediaTime)) {
     try {
       if (await inject(current.adapter.mediaTarget, videoHubMedia, [command, null])) {
@@ -304,7 +347,7 @@ async function apply(tabId, currentUrl, snapshot, options = {}) {
   }
   checkActive();
   if (!current.state.ready) {
-    pauseWrites.set(tabId, { player, paused: false, until: Date.now() + 2000 });
+    markPauseWrite(tabId, player, false);
     await send(current.adapter, "play");
     current = await read(tabId, player, state => matches(state) && state.ready, url, {
       checkActive,
@@ -345,7 +388,7 @@ async function apply(tabId, currentUrl, snapshot, options = {}) {
     if (!nativeSeek) {
       if (wantedPaused && (adapter.engine ?? player) === "videohub") {
         // The iframe API may emit a play event as a side effect of seeking.
-        pauseWrites.set(tabId, { player, paused: false, until: Date.now() + 2000 });
+        markPauseWrite(tabId, player, false);
       }
       await send(adapter, "seek", seek);
     }
@@ -391,7 +434,26 @@ function makeSnapshot(url, adapter, state) {
   };
 }
 
+const preferences = createSettingsStore();
 const rooms = roomController({
+  preferences,
+  async readEvents(tabId, joinedAt) {
+    const events = await drainPlayerEvents(tabId, joinedAt);
+    return events.map(event => filterPauseWrite(tabId, event));
+  },
+  async samplePresence(tabId) {
+    try {
+      const { state } = await read(tabId, null, undefined, null, { timeout: 0 });
+      return {
+        season: state.selection.season ?? "",
+        episode: state.selection.episode ?? "",
+        time: state.ready && Number.isFinite(state.time) ? Math.min(86400, Math.max(0, Math.floor(state.time))) : null,
+        paused: state.ready ? Boolean(state.paused || state.buffering) : null,
+      };
+    } catch {
+      return null;
+    }
+  },
   async capture(tabId) {
     if (pending.has(tabId)) throw new Error("Плеер выполняет другую команду.");
     const url = titleUrl((await chrome.tabs.get(tabId)).url);
@@ -440,32 +502,13 @@ async function handle({ tabId, command, player, value }) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
-  if (message.command === "player-event" && sender.tab?.id != null && sender.url) {
-    const url = new URL(sender.url);
-    const tabOnYummy = sender.tab.url?.startsWith(yummyOrigin + "/");
-    const provider = sender.frameId === 0 && url.origin === "https://borutobase.ru" ? "videohub" :
-      sender.frameId !== 0 && ({
-        "https://kodikplayer.com": tabOnYummy ? "yummy-kodik" : "kodik",
-        "https://player.cdnvideohub.com": tabOnYummy ? "yummy-cvh" : "videohub",
-        "https://ru.yummyani.me": tabOnYummy && "yummy-cvh",
-        "https://alloha.yani.tv": tabOnYummy && "yummy-alloha",
-      })[url.origin];
-    const valid = Boolean(provider);
-    if (valid) {
-      message = { ...message, player: provider };
-      const written = pauseWrites.get(sender.tab.id);
-      if (written?.player === message.player && typeof message.paused === "boolean") {
-        if (Date.now() <= written.until && !message.user && written.paused === message.paused) {
-          message = { ...message, paused: undefined };
-        } else {
-          pauseWrites.delete(sender.tab.id);
-        }
-      }
-      rooms.observe(sender.tab.id, message);
-    }
-    return false;
-  }
   if (sender.url !== chrome.runtime.getURL("popup.html")) return false;
+  if (message.command === "settings-get" || message.command === "settings-save" || message.command === "settings-theme") {
+    const operation = message.command === "settings-get" ? preferences.get() :
+      message.command === "settings-save" ? preferences.save(message.value) : preferences.setTheme(message.value);
+    operation.then(result => reply({ result }), error => reply({ error: error.message }));
+    return true;
+  }
   if (["room-create", "room-join", "room-info", "room-leave"].includes(message.command)) {
     (async () => {
       if (message.command === "room-create" || message.command === "room-join") {

@@ -176,3 +176,68 @@ func TestRoomMembershipAndRecovery(t *testing.T) {
 		t.Fatalf("peer did not receive resume: %+v", got)
 	}
 }
+
+func TestRoomRoster(t *testing.T) {
+	server := httptest.NewServer(routes())
+	t.Cleanup(server.Close)
+	dial := func() *websocket.Conn {
+		t.Helper()
+		conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/ws", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
+	}
+	write := func(conn *websocket.Conn, req request) {
+		t.Helper()
+		if err := conn.WriteJSON(req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(conn *websocket.Conn, accept func(message) bool) message {
+		t.Helper()
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		for {
+			var msg message
+			if err := conn.ReadJSON(&msg); err != nil {
+				t.Fatal(err)
+			}
+			if accept(msg) {
+				return msg
+			}
+		}
+	}
+	typeIs := func(want string) func(message) bool {
+		return func(msg message) bool { return msg.Type == want }
+	}
+	host, guest := dial(), dial()
+	tolerance := int64(1000)
+	write(host, request{Type: "create", ToleranceMS: &tolerance, Nickname: "А", Roster: true})
+	if got := read(host, typeIs("error")); got.Code != "invalid_nickname" {
+		t.Fatalf("short nickname accepted: %+v", got)
+	}
+	write(host, request{Type: "create", ToleranceMS: &tolerance, Nickname: "МойНик", Roster: true})
+	joined := read(host, typeIs("joined"))
+	if len(joined.Participants) != 1 || joined.Participants[0].Role != "host" {
+		t.Fatalf("wrong initial roster: %+v", joined.Participants)
+	}
+	write(guest, request{Type: "join", Room: joined.Room, Nickname: "Guest9", Roster: true})
+	if got := read(guest, typeIs("joined")); len(got.Participants) != 2 || got.Participants[1].Nickname != "Guest9" {
+		t.Fatalf("missing guest: %+v", got.Participants)
+	}
+	timecode, paused := 896, false
+	write(guest, request{Type: "presence", Nickname: "Новый9", Presence: &presence{
+		Season: "1", Episode: "14", Time: &timecode, Paused: &paused,
+	}})
+	update := read(host, func(msg message) bool {
+		return msg.Type == "roster" && len(msg.Participants) == 2 && msg.Participants[1].Nickname == "Новый9"
+	})
+	got := update.Participants[1].Presence
+	if got.Season != "1" || got.Episode != "14" || got.Time == nil || *got.Time != timecode ||
+		got.Paused == nil || *got.Paused {
+		t.Fatalf("wrong guest presence: %+v", got)
+	}
+	_ = guest.Close()
+	read(host, func(msg message) bool { return msg.Type == "roster" && len(msg.Participants) == 1 })
+}

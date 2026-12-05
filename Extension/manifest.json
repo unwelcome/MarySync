@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MarySync — прототип плеера",
-  "version": "0.6.0",
+  "version": "0.7.2",
   "minimum_chrome_version": "116",
   "permissions": ["scripting", "storage", "webNavigation"],
   "host_permissions": [
@@ -31,5 +31,9 @@
     }
   ],
   "background": { "service_worker": "worker.js", "type": "module" },
-  "action": { "default_popup": "popup.html" }
+  "icons": { "256": "icons/MarySyncLogo.png" },
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": "icons/MarySyncLogo.png"
+  }
 }

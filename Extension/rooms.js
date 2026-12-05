@@ -1,7 +1,11 @@
 import { isPaused, positionAt } from "./playback.js";
+import { setRoomIcon } from "./icon.js";
+import { serverURL } from "./settings.js";
 
 const roomKey = tabId => `room:${tabId}`;
 const pollMs = 1500;
+const presenceMs = 500;
+const eventPollMs = 200;
 const sourceKey = state => state && JSON.stringify([
   state.url, state.player, state.selection.season, state.selection.episode, state.selection.voice,
 ]);
@@ -16,21 +20,9 @@ const labels = {
   invalid_mode: "Выберите режим комнаты.",
   shared_required: "Общая пауза доступна в режиме «Совместно».",
   stale_playback: "Источник изменился. Повторите действие в плеере.",
+  invalid_nickname: "Сервер отклонил ник.",
+  invalid_presence: "Сервер отклонил данные плеера участника.",
 };
-
-function serverURL(value, invalidMessage) {
-  let url;
-  try {
-    url = new URL(value.trim());
-  } catch {
-    throw new Error(invalidMessage);
-  }
-  const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-  if ((url.protocol !== "https:" && !(local && url.protocol === "http:")) || url.username || url.password) {
-    throw new Error("Укажите HTTPS-адрес сервера. HTTP доступен для localhost.");
-  }
-  return url;
-}
 
 function joinConfig(invitation) {
   const invalidMessage = "Вставьте полную ссылку-приглашение.";
@@ -42,7 +34,7 @@ function joinConfig(invitation) {
   return { origin: url.origin, room };
 }
 
-export function roomController({ capture, synchronize }) {
+export function roomController({ capture, synchronize, samplePresence, readEvents, preferences }) {
   const rooms = new Map();
   const ready = chrome.storage.session.get(null).then(items => {
     for (const [key, config] of Object.entries(items)) {
@@ -66,13 +58,13 @@ export function roomController({ capture, synchronize }) {
     r.observe = event => {
       if (r.status !== "connected" || (r.state && r.state.player !== event.player)) return;
       if (event.interaction) {
-        r.interactedAt = Date.now();
+        r.interactedAt = event.at;
         return;
       }
       const source = sourceKey(r.state);
       let pauseChanged = false;
       const paused = event.ended && r.role === "host" ? true : event.paused;
-      const user = event.user || Date.now() - r.interactedAt < 700;
+      const user = event.user || (event.at ?? Date.now()) - r.interactedAt < 700;
       if (typeof paused === "boolean" && !r.restore && source) {
         if (r.mode === "shared" && paused !== r.state.paused && (paused || !r.state.buffering)) {
           r.pauseIntent = { paused, source, version: r.state.version, user };
@@ -107,6 +99,9 @@ export function roomController({ capture, synchronize }) {
       const current = () => live() && sourceKey(r.state) === source;
       r.busy = true;
       try {
+        // A player click must be processed before a room update can undo it.
+        await r.pollEvents?.();
+        if (!live()) return;
         const tab = await chrome.tabs.get(tabId);
         if (tab.status !== "complete") return;
         if (r.pauseIntent) {
@@ -191,15 +186,43 @@ export function roomController({ capture, synchronize }) {
       const socket = new WebSocket(url);
       r.socket = socket;
       let heartbeat;
+      let presenceTimer;
+      let eventTimer;
+      let pendingEvents;
+      let readingPresence = false;
       const send = data => {
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(data));
       };
       const ping = () => send({ type: "ping", clientTime: Date.now() });
-      socket.addEventListener("open", () => {
-        if (!active()) return;
+      function pollEvents(joinedAt) {
+        const connected = () => active() && r.socket === socket && r.status === "connected";
+        if (!connected()) return;
+        pendingEvents ??= readEvents(tabId, joinedAt).then(events => {
+          if (connected()) for (const event of events) r.observe(event);
+        }).catch(() => {
+          // A frame or tab can disappear during navigation.
+        }).finally(() => { pendingEvents = null; });
+        return pendingEvents;
+      }
+
+      async function reportPresence() {
+        if (readingPresence || !active() || r.socket !== socket || r.status !== "connected") return;
+        readingPresence = true;
+        try {
+          const [presence, { nickname }] = await Promise.all([samplePresence(tabId), preferences.get()]);
+          if (active() && r.socket === socket) send({ type: "presence", nickname, presence });
+        } catch {
+          // A transient read error will be retried on the next sample.
+        } finally {
+          readingPresence = false;
+        }
+      }
+      socket.addEventListener("open", async () => {
+        const { nickname } = await preferences.get();
+        if (!active() || socket.readyState !== WebSocket.OPEN) return;
         ping();
-        send(config.room ? { type: "join", room: config.room, hostToken: config.hostToken } :
-          { type: "create", ...settings });
+        send(config.room ? { type: "join", room: config.room, hostToken: config.hostToken, nickname, roster: true } :
+          { type: "create", ...settings, nickname, roster: true });
         heartbeat = setInterval(ping, 15_000);
       });
       socket.addEventListener("message", event => {
@@ -212,6 +235,7 @@ export function roomController({ capture, synchronize }) {
           if ((config.mode ?? settings?.mode) === "shared" && msg.mode !== "shared") {
             r.status = "failed";
             r.issue = "Сервер не подтвердил режим «Совместно». Обновите сервер MarySync и создайте новую комнату.";
+            void setRoomIcon(tabId, false);
             clearInterval(r.poll);
             socket.close();
             return;
@@ -222,6 +246,15 @@ export function roomController({ capture, synchronize }) {
           r.state = msg.state;
           r.restore = msg.role === "host" && Boolean(msg.state);
           r.status = "connected";
+          const joinedAt = Date.now();
+          r.pollEvents = () => pollEvents(joinedAt);
+          eventTimer = setInterval(r.pollEvents, eventPollMs);
+          r.participants = msg.participants ?? null;
+          void setRoomIcon(tabId, true);
+          if (r.participants) {
+            presenceTimer = setInterval(() => void reportPresence(), presenceMs);
+            void reportPresence();
+          }
           r.retryMs = 1000;
           r.issue = null;
           config.room = msg.room;
@@ -230,6 +263,7 @@ export function roomController({ capture, synchronize }) {
           void chrome.storage.session.set({ [roomKey(tabId)]: config });
           kick();
         }
+        if (msg.type === "roster" && Array.isArray(msg.participants)) r.participants = msg.participants;
         if (msg.type === "state" && (!r.state || msg.state.version > r.state.version)) {
           const pauseChanged = msg.state.pauseVersion !== r.state?.pauseVersion;
           r.state = msg.state;
@@ -243,6 +277,7 @@ export function roomController({ capture, synchronize }) {
           r.issue = labels[msg.code] ?? "Сервер отклонил команду.";
           if (r.status !== "connected") {
             r.status = "failed";
+            void setRoomIcon(tabId, false);
             clearInterval(r.poll);
             socket.close();
             void chrome.storage.session.remove(roomKey(tabId));
@@ -251,6 +286,9 @@ export function roomController({ capture, synchronize }) {
       });
       socket.addEventListener("close", () => {
         clearInterval(heartbeat);
+        clearInterval(presenceTimer);
+        clearInterval(eventTimer);
+        if (r.socket === socket) r.pollEvents = null;
         r.pauseIntent = null;
         if (!active() || r.status === "failed") return;
         if (!config.room && r.status === "connecting") {
@@ -276,6 +314,7 @@ export function roomController({ capture, synchronize }) {
       clearInterval(r.poll);
       clearTimeout(r.retryTimer);
       r.socket?.close();
+      void setRoomIcon(tabId, false);
     }
     await chrome.storage.session.remove(roomKey(tabId));
   }
@@ -293,12 +332,14 @@ export function roomController({ capture, synchronize }) {
         role: r.role, status: r.status, issue: r.issue, toleranceMs: r.toleranceMs,
         mode: r.mode, personalPaused: r.personalPaused,
         buffering: Boolean(r.state?.buffering),
+        participants: r.participants,
         invitation: r.config.room ? `${r.config.origin}/join#${r.config.room}` : null,
       };
     }
     if (r && r.status !== "failed") throw new Error("Сначала выйдите из текущей комнаты.");
     if (command === "room-create") {
-      const url = serverURL(value.server, "Укажите полный адрес сервера, например https://marysync.example.com.");
+      const server = value.server ?? (await preferences.get()).server;
+      const url = serverURL(server, "Укажите полный адрес сервера, например https://marysync.4aik.tech.");
       if (!Number.isSafeInteger(value.toleranceMs) || value.toleranceMs < 0) {
         throw new Error("Укажите неотрицательное допустимое расхождение.");
       }
@@ -313,10 +354,13 @@ export function roomController({ capture, synchronize }) {
 
   chrome.tabs.onRemoved.addListener(tabId => void ready.then(() => leave(tabId)));
   chrome.webNavigation.onCommitted.addListener(details => {
-    if (details.frameId !== 0 || details.transitionType !== "reload") return;
+    if (details.frameId !== 0) return;
     void ready.then(() => {
       const r = rooms.get(details.tabId);
-      if (r?.role === "host" && r.state) r.restore = true;
+      if (r?.status === "connected" || (r?.status === "reconnecting" && r.config.room)) {
+        void setRoomIcon(details.tabId, true);
+      }
+      if (details.transitionType === "reload" && r?.role === "host" && r.state) r.restore = true;
     });
   });
   return {

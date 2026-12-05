@@ -9,19 +9,23 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 )
 
 const (
-	roomTTL    = 6 * time.Hour
-	maxRooms   = 1000
-	maxMembers = 32
-	modeHost   = "host"
-	modeShared = "shared"
+	roomTTL        = 6 * time.Hour
+	maxRooms       = 1000
+	maxMembers     = 32
+	modeHost       = "host"
+	modeShared     = "shared"
+	rosterInterval = 500 * time.Millisecond
 )
 
 type selection struct {
@@ -101,6 +105,20 @@ type snapshot struct {
 	PauseVersion uint64 `json:"pauseVersion,omitempty"`
 }
 
+type presence struct {
+	Season  string `json:"season"`
+	Episode string `json:"episode"`
+	Time    *int   `json:"time"`
+	Paused  *bool  `json:"paused"`
+}
+
+type participant struct {
+	ID       uint64   `json:"id"`
+	Nickname string   `json:"nickname"`
+	Role     string   `json:"role"`
+	Presence presence `json:"presence"`
+}
+
 type request struct {
 	Type        string    `json:"type"`
 	Room        string    `json:"room"`
@@ -113,25 +131,31 @@ type request struct {
 	SampledAt   int64     `json:"sampledAt"`
 	Seek        bool      `json:"seek"`
 	State       *playback `json:"state"`
+	Nickname    string    `json:"nickname"`
+	Roster      bool      `json:"roster"`
+	Presence    *presence `json:"presence"`
 }
 
 type message struct {
-	Type        string    `json:"type"`
-	Room        string    `json:"room,omitempty"`
-	Role        string    `json:"role,omitempty"`
-	HostToken   string    `json:"hostToken,omitempty"`
-	ToleranceMS *int64    `json:"toleranceMs,omitempty"`
-	Mode        string    `json:"mode,omitempty"`
-	State       *snapshot `json:"state,omitempty"`
-	ClientTime  int64     `json:"clientTime,omitempty"`
-	ServerTime  int64     `json:"serverTime,omitempty"`
-	Code        string    `json:"code,omitempty"`
+	Type         string        `json:"type"`
+	Room         string        `json:"room,omitempty"`
+	Role         string        `json:"role,omitempty"`
+	HostToken    string        `json:"hostToken,omitempty"`
+	ToleranceMS  *int64        `json:"toleranceMs,omitempty"`
+	Mode         string        `json:"mode,omitempty"`
+	State        *snapshot     `json:"state,omitempty"`
+	ClientTime   int64         `json:"clientTime,omitempty"`
+	ServerTime   int64         `json:"serverTime,omitempty"`
+	Code         string        `json:"code,omitempty"`
+	Participants []participant `json:"participants,omitempty"`
 }
 
 type client struct {
-	conn *websocket.Conn
-	out  chan message
-	room *room
+	conn        *websocket.Conn
+	out         chan message
+	room        *room
+	profile     participant
+	wantsRoster bool
 }
 
 func (c *client) send(m message) {
@@ -143,15 +167,18 @@ func (c *client) send(m message) {
 }
 
 type room struct {
-	id            string
-	token         string
-	toleranceMS   int64
-	mode          string
-	members       map[*client]struct{}
-	host          *client
-	state         *snapshot
-	sourceVersion uint64
-	emptySince    time.Time
+	id                string
+	token             string
+	toleranceMS       int64
+	mode              string
+	members           map[*client]struct{}
+	host              *client
+	state             *snapshot
+	sourceVersion     uint64
+	emptySince        time.Time
+	nextParticipantID uint64
+	rosterTimer       *time.Timer
+	rosterDirty       bool
 }
 
 func (r *room) broadcast() {
@@ -163,6 +190,61 @@ func (r *room) broadcast() {
 type hub struct {
 	mu    sync.Mutex
 	rooms map[string]*room
+}
+
+func (r *room) roster() []participant {
+	entries := make([]participant, 0, len(r.members))
+	for c := range r.members {
+		entries = append(entries, c.profile)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
+	return entries
+}
+
+// Called with the hub mutex held. Coalesce arrivals, departures and samples
+// so every subscriber gets at most one roster update per half second.
+func (h *hub) scheduleRoster(r *room) {
+	if r.rosterTimer != nil {
+		return
+	}
+	r.rosterTimer = time.AfterFunc(rosterInterval, func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		r.rosterTimer = nil
+		var recipients []*client
+		for c := range r.members {
+			if c.wantsRoster {
+				recipients = append(recipients, c)
+			}
+		}
+		if len(recipients) == 0 {
+			return
+		}
+		if r.rosterDirty {
+			update := message{Type: "roster", Participants: r.roster()}
+			for _, c := range recipients {
+				c.send(update)
+			}
+			r.rosterDirty = false
+		}
+		h.scheduleRoster(r)
+	})
+}
+
+func validNickname(s string) bool {
+	size := utf8.RuneCountInString(s)
+	return size >= 2 && size <= 20 && !strings.ContainsFunc(s, func(r rune) bool {
+		return !(r >= '0' && r <= '9' || unicode.IsLetter(r) && unicode.In(r, unicode.Latin, unicode.Cyrillic))
+	})
+}
+
+func randomNickname() string {
+	var name [6]byte
+	_, _ = rand.Read(name[:])
+	for i := range name {
+		name[i] = 'a' + name[i]%26
+	}
+	return string(name[:])
 }
 
 func secret(size int) string {
@@ -180,6 +262,7 @@ func (h *hub) remove(c *client) {
 	defer h.mu.Unlock()
 	if r := c.room; r != nil {
 		delete(r.members, c)
+		r.rosterDirty = true
 		if r.host == c {
 			r.host = nil
 		}
@@ -209,6 +292,10 @@ func (h *hub) handle(c *client, req request) {
 	case "create", "join":
 		if c.room != nil {
 			failure(c, "already_joined")
+			return
+		}
+		if req.Nickname != "" && !validNickname(req.Nickname) {
+			failure(c, "invalid_nickname")
 			return
 		}
 		h.clean(now)
@@ -265,7 +352,41 @@ func (h *hub) handle(c *client, req request) {
 		}
 		c.room = r
 		r.members[c] = struct{}{}
+		nickname := req.Nickname
+		if nickname == "" {
+			nickname = randomNickname()
+		}
+		r.nextParticipantID++
+		c.profile = participant{ID: r.nextParticipantID, Nickname: nickname, Role: ack.Role}
+		c.wantsRoster = req.Roster
+		r.rosterDirty = true
+		if c.wantsRoster {
+			ack.Participants = r.roster()
+			h.scheduleRoster(r)
+		}
 		c.send(ack)
+	case "presence":
+		r := c.room
+		if r == nil || !c.wantsRoster {
+			return
+		}
+		if _, joined := r.members[c]; !joined {
+			return
+		}
+		if !validNickname(req.Nickname) {
+			failure(c, "invalid_nickname")
+			return
+		}
+		if p := req.Presence; p != nil {
+			if len(p.Season) > 256 || len(p.Episode) > 256 ||
+				p.Time != nil && (*p.Time < 0 || *p.Time > 86400) {
+				failure(c, "invalid_presence")
+				return
+			}
+			c.profile.Presence = *p
+		}
+		c.profile.Nickname = req.Nickname
+		r.rosterDirty = true
 	case "publish":
 		r := c.room
 		if r == nil || r.host != c {

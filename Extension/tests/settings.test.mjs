@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createSettingsStore, defaultServer } from "../settings.js";
+import { createSettingsStore, defaultServer } from "../src/background/settings.ts";
 
 test("automatic writes preserve independent settings and recover after invalid input", async () => {
   const stored = { nickname: "Initial", roomServer: "https://old.example", theme: "light" };

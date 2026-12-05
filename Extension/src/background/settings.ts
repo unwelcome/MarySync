@@ -1,8 +1,12 @@
-export const defaultServer = "https://marysync.4aik.tech";
+import type { Settings, Setting } from "../shared/messages.ts";
+import { defaultServer } from "../shared/models.ts";
 
-export function serverURL(value, invalidMessage) {
+export { defaultServer };
+
+export function serverURL(value: unknown, invalidMessage: string) {
   let url;
   try {
+    if (typeof value !== "string") throw new Error(invalidMessage);
     url = new URL(value.trim());
   } catch {
     throw new Error(invalidMessage);
@@ -14,7 +18,7 @@ export function serverURL(value, invalidMessage) {
   return url;
 }
 
-function validNickname(value) {
+function validNickname(value: unknown): value is string {
   if (typeof value !== "string") return false;
   const letters = [...value];
   return letters.length >= 2 && letters.length <= 20 && letters.every(char =>
@@ -30,13 +34,14 @@ function randomNickname() {
 
 export function createSettingsStore() {
   const keys = ["nickname", "roomServer", "theme"];
-  let current;
-  let writes = Promise.resolve();
+  let current: Settings;
+  let writes: Promise<unknown> = Promise.resolve();
   const ready = Promise.all([chrome.storage.local.get(keys), chrome.storage.session.get("lastServer")])
     .then(async ([saved, session]) => {
+      const server = [saved.roomServer, session.lastServer].find(value => typeof value === "string" && value.length > 0);
       current = {
         nickname: validNickname(saved.nickname) ? saved.nickname : randomNickname(),
-        server: saved.roomServer || session.lastServer || defaultServer,
+        server: typeof server === "string" ? server : defaultServer,
         theme: saved.theme === "dark" ? "dark" : "light",
       };
       if (current.nickname !== saved.nickname) {
@@ -49,7 +54,7 @@ export function createSettingsStore() {
       await ready;
       return current;
     },
-    save(field, value) {
+    save(field: Setting, value: string) {
       const saved = writes.then(async () => {
         await ready;
         switch (field) {
@@ -73,7 +78,7 @@ export function createSettingsStore() {
         }
         return value;
       });
-      writes = saved.catch(() => {});
+      writes = saved.catch(() => undefined);
       return saved;
     },
   };

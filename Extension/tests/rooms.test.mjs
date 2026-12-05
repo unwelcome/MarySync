@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { roomController } from "../rooms.js";
+import { roomController } from "../src/sync/rooms.js";
 
 test("the participant who resumes is left playing while the shared state arrives", async t => {
   const settle = () => new Promise(resolve => setImmediate(resolve));

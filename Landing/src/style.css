@@ -1,0 +1,112 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: Inter, "Segoe UI", sans-serif;
+  --color-page: var(--page);
+  --color-surface: var(--surface);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-accent: var(--accent);
+  --color-button: var(--button);
+  --color-wash: var(--wash);
+}
+
+@layer base {
+  :root {
+    color-scheme: light;
+    --page: #f7f9ff;
+    --surface: #fff;
+    --ink: #122143;
+    --muted: #4a5a79;
+    --line: #d7e1f4;
+    --accent: #164fc8;
+    --button: #164fc8;
+    --wash: #e7efff;
+  }
+
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --page: #10182b;
+    --surface: #17233c;
+    --ink: #f0f5ff;
+    --muted: #b6c3df;
+    --line: #344463;
+    --accent: #a4c4ff;
+    --button: #275bd2;
+    --wash: #203359;
+  }
+
+  body {
+    @apply bg-page font-sans leading-[1.55] text-ink;
+  }
+
+  :focus-visible {
+    @apply outline-3 outline-offset-4 outline-accent;
+  }
+
+  code {
+    @apply text-accent wrap-anywhere;
+  }
+}
+
+@utility frame {
+  @apply mx-auto w-[min(1120px,calc(100%-48px))] max-[420px]:w-[calc(100%-32px)];
+}
+
+@utility section-title {
+  @apply text-[clamp(1.7rem,3.4vw,2.45rem)] font-bold tracking-[-.035em];
+}
+
+@layer components {
+  .orbit {
+    @apply absolute size-[110%] rounded-full border border-[#8bbaff38];
+  }
+
+  .player {
+    @apply absolute w-[57%] rounded-xl border border-[#9dbfff80] bg-[#102650] p-[3%] shadow-[0_16px_35px_#06153880];
+  }
+
+  .screen {
+    @apply grid aspect-video place-items-center rounded-[7px];
+  }
+
+  .play {
+    @apply grid aspect-square w-[21%] place-items-center rounded-full border border-[#d5e7ff80] bg-[#eef5ff25];
+  }
+
+  .play::before {
+    @apply ml-[9%] aspect-square w-[32%] bg-[#f0f6ff] content-[''];
+    clip-path: polygon(0 0, 100% 50%, 0 100%);
+  }
+
+  .timeline {
+    @apply mt-[7%] mb-[2%] h-1 rounded-full bg-[#30466d];
+  }
+
+  .timeline::before {
+    @apply block h-full w-[58%] rounded-full bg-[#8dbaff] content-[''];
+  }
+
+  .steps {
+    counter-reset: steps;
+  }
+
+  .steps > li {
+    @apply min-w-0 rounded-[14px] border border-line bg-surface p-[23px];
+    counter-increment: steps;
+  }
+
+  .steps > li::before {
+    @apply mb-3 inline-grid size-8 place-items-center rounded-full bg-wash font-bold text-accent;
+    content: counter(steps);
+  }
+
+  .steps h3 {
+    @apply mb-1.5 text-[1.1rem] font-bold;
+  }
+
+  .steps p {
+    @apply text-muted;
+  }
+}

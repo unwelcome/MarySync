@@ -1,6 +1,6 @@
-import { isPaused, positionAt } from "./playback.js";
-import { setRoomIcon } from "./icon.js";
-import { serverURL } from "./settings.js";
+import { isPaused, positionAt } from "./playback.ts";
+import { setRoomIcon } from "../background/icon.ts";
+import { serverURL } from "../background/settings.ts";
 
 const roomKey = tabId => `room:${tabId}`;
 const pollMs = 1500;

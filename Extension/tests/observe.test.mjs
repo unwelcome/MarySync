@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 
-const source = readFileSync(new URL("../observe.js", import.meta.url), "utf8");
+const source = readFileSync(new URL("../playback-events.js", import.meta.url), "utf8");
 
 function observer() {
   const handlers = new Map();

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MarySync — прототип плеера",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "minimum_chrome_version": "116",
   "permissions": ["scripting", "storage", "webNavigation"],
   "host_permissions": [
@@ -15,7 +15,7 @@
   "content_scripts": [
     {
       "matches": ["https://borutobase.ru/anime-seriali/*"],
-      "js": ["observe.js"],
+      "js": ["playback-events.js"],
       "run_at": "document_start"
     },
     {
@@ -25,7 +25,7 @@
         "https://ru.yummyani.me/*",
         "https://alloha.yani.tv/*"
       ],
-      "js": ["observe.js"],
+      "js": ["playback-events.js"],
       "all_frames": true,
       "run_at": "document_start"
     }
